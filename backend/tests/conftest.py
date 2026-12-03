@@ -77,8 +77,12 @@ async def _ensure_tables():
 
 
 @pytest.fixture
-async def client():
-    """Async HTTP test client connected to the app."""
+async def client(monkeypatch):
+    """Use a stable historical execution mark; price/history API tests are separate."""
+    import importlib
+    from unittest.mock import AsyncMock
+    tx = importlib.import_module('app.engine.transaction_executor')
+    monkeypatch.setattr(tx, 'get_current_price_auto', AsyncMock(return_value=100.0))
     from httpx import AsyncClient, ASGITransport
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:

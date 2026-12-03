@@ -89,6 +89,13 @@ class TransactionExecutor:
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
             raise TransactionExecutionError('Expected a positive whole-share quantity')
         mode = get_data_mode()
+        from math import isfinite
+        if side not in ('buy', 'sell') or order_type not in ('market', 'limit'):
+            raise TransactionExecutionError('Unsupported order side or type')
+        if order_type == 'limit' and (limit_price is None or not isfinite(limit_price) or limit_price <= 0):
+            raise TransactionExecutionError('Limit price must be positive and finite')
+        if mode == 'replay':
+            raise TransactionExecutionError('Replay cannot execute orders in the operational portfolio')
         if is_autonomous and mode != 'live':
             raise TransactionExecutionError('Autonomous execution requires live mode')
         if mode == 'live':
@@ -100,7 +107,6 @@ class TransactionExecutor:
         else:
             quote = {}
             current_price = await get_current_price_auto(symbol)
-        from math import isfinite
         if current_price is None or not isfinite(float(current_price)) or float(current_price) <= 0:
             raise TransactionExecutionError('No valid price available')
         current_price = float(current_price)
@@ -109,7 +115,8 @@ class TransactionExecutor:
             portfolio_id = await self._resolve_portfolio_id(db)
             if get_data_mode() != mode or (mode == 'live' and (
                 not market_status().get('is_open') or not upstox_client.auth_valid or
-                not fresh(quote.get('exchange_timestamp'), settings.STALE_DATA_SECONDS)
+                not fresh(quote.get('exchange_timestamp'), settings.STALE_DATA_SECONDS) or
+                (is_autonomous and not self._autonomy_enabled())
             )):
                 raise TransactionExecutionError('Market unavailable or symbol quote is stale')
             return await self._execute_locked(
@@ -182,15 +189,6 @@ class TransactionExecutor:
         if exit_guard is not None and (side != 'sell' or not exit_guard(existing, current_price)):
             raise TransactionExecutionError('Risk exit no longer applicable', 409)
 
-        # ---- 5. Cash check (buy-side) ----
-        if side == "buy":
-            rough = _round_paise(quantity * current_price * 1.005)
-            if rough > portfolio.cash_balance:
-                raise TransactionExecutionError(
-                    f"Insufficient cash: ≈ ₹{rough:.2f} needed, "
-                    f"₹{portfolio.cash_balance:.2f} available"
-                )
-
         # ---- 6. Create order (flush to get id, NOT commit) ----
         order = Order(
             portfolio_id=portfolio_id,
@@ -212,11 +210,14 @@ class TransactionExecutor:
         )
 
         if not success or trade is None:
+            summary = self._order_summary(order)
+            summary['id'] = None  # The rejected order is not persisted.
+            summary['status'] = OrderStatus.REJECTED.value
             await db.rollback()
             return {
                 "success": False,
                 "message": message,
-                "order": self._order_summary(order),
+                "order": summary,
                 "trade_id": None,
             }
 
@@ -308,11 +309,11 @@ class TransactionExecutor:
         portfolio.unrealized_pnl = total_unreal
         portfolio.updated_at = datetime.now(timezone.utc)
 
-        # ---- 10. Commit (atomic) ----
+        # Materialize the response before commit; no post-commit database I/O.
+        await db.flush()
+        summary = self._order_summary(order)
+        trade_id = trade.id
         await db.commit()
-
-        # ---- 11. Refresh for response ----
-        await db.refresh(order)
 
         logger.info(
             "TxExecutor: %s %s %.0f @ ₹%.2f  txn=₹%.2f  %s",
@@ -325,13 +326,18 @@ class TransactionExecutor:
         return {
             "success": True,
             "message": "Order executed",
-            "order": self._order_summary(order),
-            "trade_id": trade.id,
+            "order": summary,
+            "trade_id": trade_id,
         }
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _autonomy_enabled() -> bool:
+        from app.engine.scheduler import scheduler
+        return scheduler.autonomous_enabled
+
     @staticmethod
     async def _resolve_portfolio_id(db: AsyncSession) -> int:
         result = await db.execute(

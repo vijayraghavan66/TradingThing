@@ -253,16 +253,14 @@ async def toggle_autonomous():
     from app.engine.scheduler import scheduler
 
     if scheduler.autonomous_enabled:
-        scheduler.autonomous_enabled = False
-        scheduler._save_autonomous_state()
+        scheduler.set_autonomous(equities=False)
         if scheduler.trader.running:
             scheduler.trader.stop()
         scheduler.disable_keep_awake()
         return {"autonomous_enabled": False, "scheduler_state": scheduler.state}
 
     # Enable
-    scheduler.autonomous_enabled = True
-    scheduler._save_autonomous_state()
+    scheduler.set_autonomous(equities=True)
     if not scheduler._running:
         await scheduler.start()
     # Auto-enable keep-awake when autonomous trading starts
@@ -281,18 +279,16 @@ async def toggle_crypto_autonomous():
     from app.engine.crypto_auto_trader import crypto_auto_trader
 
     if scheduler.crypto_autonomous_enabled:
-        scheduler.crypto_autonomous_enabled = False
-        scheduler._save_autonomous_state()
+        scheduler.set_autonomous(crypto=False)
         if crypto_auto_trader.running:
             crypto_auto_trader.stop()
         return {"crypto_autonomous_enabled": False}
 
     # Enable
-    scheduler.crypto_autonomous_enabled = True
-    scheduler._save_autonomous_state()
+    scheduler.set_autonomous(crypto=True)
 
     # Start the crypto trader task if the scheduler loop is already running
-    if scheduler._running and not crypto_auto_trader.running:
+    if scheduler._running and (scheduler._crypto_trader_task is None or scheduler._crypto_trader_task.done()):
         scheduler._crypto_trader_task = asyncio.create_task(scheduler._run_crypto_trader())
 
     scheduler.enable_keep_awake()

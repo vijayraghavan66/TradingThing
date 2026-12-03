@@ -12,6 +12,7 @@ Accounting invariants (enforced here and in orders.py):
 from datetime import datetime
 from typing import Optional, Tuple
 import random
+import math
 from app.models.order import Order, OrderStatus, OrderType, OrderSide
 from app.models.trade import Trade
 from app.models.portfolio import Portfolio
@@ -37,23 +38,15 @@ class OrderExecutor:
     # ------------------------------------------------------------------
     # Transaction costs
     # ------------------------------------------------------------------
-    def calculate_transaction_costs(self, fill_value: float) -> float:
-        """Calculate total transaction costs for a trade (including spread)."""
-        # Brokerage: max ₹50 per trade
-        brokerage = min(fill_value * (settings.BRKERAGE_PERCENT / 100.0), 50.0)
-        # STT (buy-side: 0.1 % on equity delivery; sell-side: 0.1 %)
+    def calculate_transaction_costs(self, fill_value: float, side: OrderSide) -> float:
+        """Equity delivery simulation; excludes demat/DP and IPFT charges."""
+        brokerage = settings.NSE_DELIVERY_BROKERAGE
         stt = fill_value * settings.SECV_TAX
-        # Stamp duty (buy-side only; 0.015 % on equity delivery)
-        stamp_duty = fill_value * settings.STAMP_DUTY
-        # GST (18 % on brokerage)
-        gst = brokerage * (settings.GST_PERCENT / 100.0)
-        # Exchange charges
+        stamp_duty = fill_value * settings.STAMP_DUTY if side == OrderSide.BUY else 0.0
         exchange_charges = fill_value * settings.EXCHANGE_CHGS
-        # SEBI turnover fee
+        gst = (brokerage + exchange_charges) * settings.GST_PERCENT
         sebi_fee = fill_value * settings.SLTP_CHGS
-
-        total = brokerage + stt + stamp_duty + gst + exchange_charges + sebi_fee
-        return _round_paise(total)
+        return _round_paise(brokerage + stt + stamp_duty + gst + exchange_charges + sebi_fee)
 
     # ------------------------------------------------------------------
     # Slippage
@@ -84,7 +77,13 @@ class OrderExecutor:
             if (order.side == OrderSide.BUY and lp < current_price) or \
                (order.side == OrderSide.SELL and lp > current_price):
                 return False, 0.0, 0.0
-            fill = lp
+            # Fill at the available price, not at the less favorable limit.
+            ticks = current_price / self.min_tick_size
+            ticks = math.ceil(ticks - 1e-9) if order.side == OrderSide.BUY else math.floor(ticks + 1e-9)
+            fill = _round_paise(ticks * self.min_tick_size)
+            if (order.side == OrderSide.BUY and fill > lp) or (order.side == OrderSide.SELL and fill < lp):
+                return False, 0.0, 0.0
+            return True, fill, 0.0
         elif order.order_type in (OrderType.STOP_LOSS, OrderType.STOP_LOSS_LIMIT):
             sp = order.stop_price or 0
             if order.side == OrderSide.SELL and current_price <= sp:
@@ -113,9 +112,6 @@ class OrderExecutor:
         if order.is_complete():
             return False, None, "Order already complete"
 
-        if not await self._check_risk_limits(order, portfolio):
-            return False, None, "Order rejected by risk management"
-
         filled, fill_price, _slippage = self.simulate_fill(order, current_price)
         if not filled:
             order.status = OrderStatus.REJECTED
@@ -123,7 +119,15 @@ class OrderExecutor:
             return False, None, "Order not filled (limit/stop conditions not met)"
 
         fill_value = _round_paise(order.quantity * fill_price)
-        txn_cost = self.calculate_transaction_costs(fill_value)
+        if fill_value <= 0:
+            return False, None, 'Fill value must be positive'
+        txn_cost = self.calculate_transaction_costs(fill_value, order.side)
+        if order.side == OrderSide.BUY:
+            cap = _round_paise(portfolio.current_capital * settings.MAX_POSITION_SIZE_PERCENT / 100)
+            if fill_value > cap or cap <= 0:
+                return False, None, 'Order exceeds maximum position size'
+            if _round_paise(fill_value + txn_cost) > portfolio.cash_balance:
+                return False, None, 'Insufficient cash for fill and fees'
 
         # --- update order ----------------------------------------------------
         order.filled_quantity = order.quantity
@@ -137,10 +141,12 @@ class OrderExecutor:
         pnl: Optional[float] = None
         if order.side == OrderSide.SELL and existing_position is not None and existing_position.quantity > 0:
             sell_qty = min(order.quantity, existing_position.quantity)
-            # Allocated cost basis (proportional share of full position cost basis)
-            full_cb = existing_position.cost_basis()
-            per_share_cb = full_cb / existing_position.quantity if existing_position.quantity > 0 else 0.0
-            allocated_cb = _round_paise(per_share_cb * sell_qty)
+            remaining = existing_position.quantity - sell_qty
+            # Use the complement of the remaining basis so rounding cannot lose a paise.
+            entry_fees_left = _round_paise(existing_position.entry_transaction_cost *
+                                         (remaining / existing_position.quantity))
+            remaining_basis = _round_paise(remaining * existing_position.average_price + entry_fees_left)
+            allocated_cb = _round_paise(existing_position.cost_basis() - remaining_basis)
             # Net sale proceeds
             net_proceeds = _round_paise(fill_value - txn_cost)
             # Realised P&L = net_proceeds − allocated_cost_basis
@@ -161,18 +167,4 @@ class OrderExecutor:
         portfolio.total_trades += 1
         portfolio.updated_at = datetime.utcnow()
 
-        logger.info(
-            "Order filled: %s %s %.0f @ ₹%.2f  txn=₹%.2f  %s",
-            order.side.value, order.symbol, order.quantity, fill_price, txn_cost,
-            f"P&L=₹{pnl:.2f}" if pnl is not None else "",
-        )
         return True, trade, "Order executed successfully"
-
-    # ------------------------------------------------------------------
-    async def _check_risk_limits(self, order: Order, portfolio: Portfolio) -> bool:
-        max_position_value = portfolio.current_capital * (settings.MAX_POSITION_SIZE_PERCENT / 100.0)
-        order_value = order.quantity * (order.limit_price or order.stop_price or 100)
-        if order_value > max_position_value:
-            logger.warning("Order exceeds max position size: ₹%.2f > ₹%.2f", order_value, max_position_value)
-            return False
-        return True

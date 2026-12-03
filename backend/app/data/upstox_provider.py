@@ -175,7 +175,7 @@ class UpstoxClient:
         try:
             from upstox_client import MarketQuoteV3Api
             mq = MarketQuoteV3Api(self._api_client)
-            response = mq.get_full_market_quote_v3(instrument_key=test_key)
+            response = await asyncio.to_thread(mq.get_full_market_quote_v3, instrument_key=test_key, _request_timeout=10)
             data = response.to_dict() if hasattr(response, "to_dict") else response
 
             if data.get("status") == "success":
@@ -190,7 +190,8 @@ class UpstoxClient:
                 return {"success": False, "message": f"Upstox error: {err_msg}"}
         except Exception as e:
             self.auth_valid = False
-            return {"success": False, "message": f"Auth verification failed: {e}"}
+            logger.warning('Upstox authentication verification failed (%s, HTTP %s)', type(e).__name__, getattr(e, 'status', None))
+            return {"success": False, "message": "Upstox authentication request failed"}
 
     # ---- HTTP quotes (V3) --------------------------------------------------
 
@@ -230,33 +231,24 @@ class UpstoxClient:
         try:
             from upstox_client import MarketQuoteV3Api
             mq = MarketQuoteV3Api(self._api_client)
-            response = await asyncio.to_thread(mq.get_full_market_quote_v3, instrument_key=key_str)
+            response = await asyncio.to_thread(mq.get_full_market_quote_v3, instrument_key=key_str, _request_timeout=10)
             data = response.to_dict() if hasattr(response, "to_dict") else response
 
             if data.get("status") == "success":
                 quotes = data.get("data", {})
                 result: Dict[str, Any] = {}
                 for api_key, q in quotes.items():
-                    mapped = _api_key_to_symbol.get(api_key)
-                    if mapped is None:
-                        # Last resort: try substring match
-                        for sym in symbols:
-                            short = sym.replace(".NS", "").upper()
-                            if short in api_key or api_key.endswith(f":{short}"):
-                                mapped = sym
-                                break
+                    token = q.get('instrument_token')
+                    mapped = _api_key_to_symbol.get(token if token else api_key)
                     if mapped is None:
                         continue
-                    ohlc = q.get("ohlc", {})
-                    exch_ts = q.get("last_trade_time") or q.get("timestamp")
-                    if exch_ts and isinstance(exch_ts, (int, float)):
-                        from datetime import timezone as tz
-                        exch_ts = datetime.fromtimestamp(exch_ts / 1000, tz=tz.utc).isoformat()
+                    ohlc = q.get('ohlc') or {}
+                    exch_ts = q.get('last_trade_time') or q.get('timestamp')
                     result[mapped] = {
                         "last_price": q.get("last_price"),
                         "change": q.get("net_change"),
                         "change_percent": (
-                            round(q.get("net_change", 0) / q.get("ohlc", {}).get("close", 1) * 100, 2)
+                            round(q['net_change'] / ohlc['close'] * 100, 2)
                             if q.get("net_change") and ohlc.get("close") else None
                         ),
                         "exchange_timestamp": exch_ts,
@@ -272,7 +264,10 @@ class UpstoxClient:
             else:
                 logger.warning("V3 quote API error: %s", data.get("errors"))
         except Exception as e:
-            logger.error("V3 quote fetch failed: %s", e)
+            status = getattr(e, 'status', None)
+            if status in (401, 403, '401', '403'):
+                self.auth_valid = False
+            logger.warning('Upstox quote request failed (%s, HTTP %s)', type(e).__name__, status)
         return {}
 
     # ---- historical candles (V3) -------------------------------------------

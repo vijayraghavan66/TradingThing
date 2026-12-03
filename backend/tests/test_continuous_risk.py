@@ -21,6 +21,8 @@ def test_exchange_time_rejects_missing_naive_expired_future():
 
 @pytest.mark.asyncio
 async def test_continuous_stop_revalidates_and_ignores_stale_or_outage(client, monkeypatch):
+    from app.engine.scheduler import scheduler
+    monkeypatch.setattr(scheduler, 'autonomous_enabled', True)
     import importlib
     tx_module = importlib.import_module('app.engine.transaction_executor')
     monkeypatch.setattr(tx_module, 'get_current_price_auto', AsyncMock(return_value=100))

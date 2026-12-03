@@ -200,7 +200,9 @@ async def test_crypto_ledger_atomic_and_exact(client, crypto_quote):
     assert [t['side'] for t in trades['trades']] == ['sell', 'sell', 'buy']
 
 
-async def test_unvalidated_autonomous_entry_is_rejected(crypto_quote):
+async def test_unvalidated_autonomous_entry_is_rejected(crypto_quote, monkeypatch):
+    from app.engine.scheduler import scheduler
+    monkeypatch.setattr(scheduler, 'crypto_autonomous_enabled', True)
     from app.engine.crypto_executor import crypto_executor, CryptoTransactionError
     from app.models.base import AsyncSessionLocal
     async with AsyncSessionLocal() as db:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from math import isfinite
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set
@@ -194,14 +195,9 @@ class KrakenProvider:
         return (time.monotonic() - self._last_rest_update) > threshold_s
 
     def is_symbol_stale(self, symbol: str, threshold_s: int = STALE_THRESHOLD_S) -> bool:
-        """True if the last WebSocket tick for *symbol* is older than threshold_s.
-        
-        Falls back to the global _last_rest_update if no WS tick has been received yet.
-        """
+        """True unless this symbol has a recent ticker on the current socket."""
         last = self._symbol_last_tick.get(symbol)
-        if last is None:
-            last = self._last_rest_update
-        if last == 0.0:
+        if not self._ws_connected or last is None:
             return True
         return (time.monotonic() - last) > threshold_s
 
@@ -283,6 +279,10 @@ class KrakenProvider:
         if not hasattr(self, '_connect_lock'):
             self._connect_lock = asyncio.Lock()
         async with self._connect_lock:
+            if self._ws_task and not self._ws_task.done() and not self._ws_connected:
+                if self._ws_task is not asyncio.current_task():
+                    self._ws_symbols.update(symbols or DISPLAY_SYMBOLS[:5])
+                    return False  # The existing reader owns reconnect and backoff.
             return await self._connect_websocket(symbols)
 
     async def _connect_websocket(
@@ -297,6 +297,7 @@ class KrakenProvider:
             new_syms = set(symbols) - self._ws_symbols
             if new_syms:
                 await self._ws_subscribe(new_syms)
+                self._ws_symbols.update(new_syms)
             return True
 
         self._ws_symbols = set(symbols)
@@ -312,6 +313,8 @@ class KrakenProvider:
                 ),
                 timeout=15,
             )
+            self._symbol_last_tick.clear()
+            self._last_key.clear()
             self._ws_connected = True
             self._ws_last_msg = time.monotonic()
             self._ws_last_error = None
@@ -326,9 +329,16 @@ class KrakenProvider:
             publish_connection("crypto", "websocket", "connected", f"{len(self._ws_symbols)} symbols")
             return True
 
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            socket, self._ws = self._ws, None
             self._ws_connected = False
-            self._ws = None
+            if socket is not None:
+                try:
+                    await asyncio.wait_for(socket.close(), timeout=3)
+                except (OSError, TimeoutError, websockets.ConnectionClosed):
+                    logger.warning('Kraken socket cleanup failed')
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             self._ws_last_error = str(exc)
             logger.error("Kraken WS connect failed: %s", exc)
             from app.core.events import publish_connection
@@ -360,7 +370,8 @@ class KrakenProvider:
     def ws_stale(self) -> bool:
         if not self._ws_connected:
             return True
-        return (time.monotonic() - self._ws_last_msg) > STALE_THRESHOLD_S * 2
+        latest_ticker = max(self._symbol_last_tick.values(), default=0)
+        return time.monotonic() - latest_ticker > STALE_THRESHOLD_S
 
     @property
     def ws_message_count(self) -> int:
@@ -391,18 +402,21 @@ class KrakenProvider:
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=30)
             except asyncio.TimeoutError:
                 continue
-            except (websockets.ConnectionClosed, asyncio.CancelledError):
+            except asyncio.CancelledError:
+                raise
+            except websockets.ConnectionClosed:
                 break
-            except Exception as exc:
-                logger.warning("Kraken WS read error: %s", exc)
-                await asyncio.sleep(1)
-                continue
+            except (OSError, RuntimeError) as exc:
+                logger.warning('Kraken WS read failed: %s', type(exc).__name__)
+                break
 
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError:
                 continue
 
+            if not isinstance(msg, dict):
+                continue
             self._ws_last_msg = time.monotonic()
             self._ws_message_count += 1
 
@@ -414,29 +428,36 @@ class KrakenProvider:
             ch = msg.get("channel")
             if ch == "ticker" and "data" in msg:
                 provider_ts = time.monotonic()
-                for d in msg["data"]:
-                    sym = d.get("symbol")
-                    if sym and sym in KRAKEN_SYMBOLS:
-                        bid = float(d["bid"])
-                        ask = float(d["ask"])
-                        last = float(d["last"]) if d.get("last") else (bid + ask) / 2
+                for d in msg['data'] if isinstance(msg['data'], list) else ():
+                    if not isinstance(d, dict):
+                        continue
+                    sym = d.get('symbol')
+                    if isinstance(sym, str) and sym in KRAKEN_SYMBOLS:
+                        try:
+                            bid, ask, last = (float(d[k]) for k in ('bid', 'ask', 'last'))
+                            volume = float(d.get('volume', 0))
+                            if not all(map(isfinite, (bid, ask, last, volume))) or not (0 < bid <= ask and last > 0 and volume >= 0):
+                                raise ValueError('Invalid price or volume')
+                        except (KeyError, ValueError, TypeError, OverflowError):
+                            logger.warning('Invalid Kraken ticker skipped for %s', sym)
+                            continue
                         tick = {
                             "symbol": sym,
                             "bid": bid,
                             "ask": ask,
                             "last_price": round(last, 6),
                             "spread": round(ask - bid, 6),
-                            "volume_24h": float(d.get("volume", 0)),
+                            "volume_24h": volume,
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                             "source": "kraken_ws",
                         }
                         key = (tick["bid"], tick["ask"], tick["last_price"])
+                        self._symbol_last_tick[sym] = time.monotonic()
                         if self._last_key.get(sym) == key:
-                            continue  # unchanged quote — not a new market event
+                            continue  # genuine ticker refresh, but no new price event
                         self._last_key[sym] = key
                         tick["exchange_ts"] = d.get("timestamp") or msg.get("timestamp")
                         self._quotes[sym] = tick
-                        self._symbol_last_tick[sym] = time.monotonic()
                         from app.data.market_stream import crypto_stream
                         await crypto_stream.ingest(
                             sym, tick["last_price"], source="kraken_ws",
@@ -445,8 +466,13 @@ class KrakenProvider:
                             exchange_ts=tick["exchange_ts"],
                         )
 
-        # Reconnect on close (exponential backoff, indefinite retry)
+        # Reconnect on close (exponential backoff, indefinite retry).
         self._ws_connected = False
+        if self._ws is not None:
+            try:
+                await asyncio.wait_for(self._ws.close(), timeout=3)
+            except (OSError, TimeoutError, websockets.ConnectionClosed):
+                logger.warning('Kraken socket cleanup failed before reconnect')
         self._ws = None
         backoff = 5
         max_backoff = 60
@@ -462,7 +488,7 @@ class KrakenProvider:
             )
             await asyncio.sleep(wait)
             try:
-                ok = await self.connect_websocket(saved_symbols)
+                ok = await self.connect_websocket(list(self._ws_symbols))
                 if ok:
                     logger.info("📡 Kraken WS reconnected (attempt %d)", reconnect_attempt)
                     return
@@ -470,10 +496,7 @@ class KrakenProvider:
                 logger.debug("Kraken WS reconnect error: %s", exc)
             # Exponential backoff, reset after 2 min of trying (= 10 attempts at 60s)
             backoff = min(backoff * 2, max_backoff)
-            if reconnect_attempt >= 10:
-                backoff = 5  # reset backoff — keep trying forever
-                reconnect_attempt = 0
-                logger.info("📡 Kraken WS reconnection cycle reset — continuing indefinitely")
+
 
 
 # ---------------------------------------------------------------------------

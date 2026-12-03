@@ -257,6 +257,7 @@ class DailyReport:
         Returns a dict with trades, metrics, and equity curve.
         """
         from app.engine.execution import OrderExecutor
+        from app.models.order import OrderSide
 
         end = ist_now()
         start = end - timedelta(days=lookback_days)
@@ -291,7 +292,7 @@ class DailyReport:
                 fill = opening * (1 + slip)
                 qty = int(cash * .1 / fill)
                 cost = qty * fill
-                fee = executor.calculate_transaction_costs(cost)
+                fee = executor.calculate_transaction_costs(cost, OrderSide.BUY)
                 if qty and cost + fee <= cash:
                     basis = cost + fee
                     cash -= basis
@@ -300,7 +301,7 @@ class DailyReport:
             elif pending == 'sell' and position > 0:
                 fill = opening * (1 - slip)
                 value = position * fill
-                fee = executor.calculate_transaction_costs(value)
+                fee = executor.calculate_transaction_costs(value, OrderSide.SELL)
                 cash += value - fee
                 trades.append(dict(bar=i, side='sell', price=fill, qty=position, txn=fee,
                                    pnl=round(value - fee - basis, 2)))

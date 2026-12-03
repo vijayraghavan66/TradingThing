@@ -5,7 +5,7 @@ pipeline shared by manual REST orders and autonomous trading.
 """
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional
@@ -21,7 +21,7 @@ router = APIRouter()
 class CreateOrderRequest(BaseModel):
     symbol: str
     side: str
-    quantity: int
+    quantity: StrictInt
     order_type: str = "market"
     limit_price: Optional[float] = None
 

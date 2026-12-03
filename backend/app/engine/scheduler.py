@@ -29,6 +29,11 @@ import asyncio
 import json
 import os
 import time
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
+from sqlalchemy.engine import make_url
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
@@ -71,10 +76,7 @@ class TradingScheduler:
         self._running = False
 
         # User-controlled master switch — persisted across restarts
-        self.autonomous_enabled = self._load_autonomous_state()
-
-        if not hasattr(self, "crypto_autonomous_enabled"):
-            self.crypto_autonomous_enabled = False
+        self.autonomous_enabled, self.crypto_autonomous_enabled = self._load_autonomous_state()
 
         # The actual scan engine (shared)
         self.trader = AutoTrader()
@@ -97,28 +99,34 @@ class TradingScheduler:
 
     # ---- Persistent autonomous state ---------------------------------------
 
-    def _load_autonomous_state(self) -> bool:
+    def _load_autonomous_state(self) -> tuple[bool, bool]:
         try:
-            if os.path.exists(self._STATE_FILE):
-                data = json.loads(open(self._STATE_FILE).read())
-                # Load both equities and crypto autonomous states
-                self.crypto_autonomous_enabled = data.get("crypto_autonomous_enabled", False)
-                return data.get("autonomous_enabled", False)
-        except Exception:
-            pass
-        self.crypto_autonomous_enabled = False
-        return False
+            data = json.loads(Path(self._STATE_FILE).read_text())
+            if not isinstance(data, dict):
+                raise ValueError('Expected an object')
+            return (data.get('autonomous_enabled') is True, data.get('crypto_autonomous_enabled') is True)
+        except FileNotFoundError:
+            return False, False
+        except (OSError, ValueError):
+            logger.warning('Cannot read persisted scheduler settings; defaulting to disabled')
+            return False, False
 
-    def _save_autonomous_state(self) -> None:
-        try:
-            os.makedirs(os.path.dirname(self._STATE_FILE), exist_ok=True)
-            with open(self._STATE_FILE, "w") as f:
-                json.dump({
-                    "autonomous_enabled": self.autonomous_enabled,
-                    "crypto_autonomous_enabled": getattr(self, "crypto_autonomous_enabled", False),
-                }, f)
-        except Exception:
-            pass
+    def set_autonomous(self, *, equities=None, crypto=None) -> None:
+        equities = self.autonomous_enabled if equities is None else equities
+        crypto = self.crypto_autonomous_enabled if crypto is None else crypto
+        target = Path(self._STATE_FILE)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', dir=target.parent, delete=False) as file:
+            temp = Path(file.name)
+            try:
+                json.dump({'autonomous_enabled': equities, 'crypto_autonomous_enabled': crypto}, file)
+                file.flush()
+                os.fsync(file.fileno())
+                file.close()
+                os.replace(temp, target)
+            finally:
+                temp.unlink(missing_ok=True)
+        self.autonomous_enabled, self.crypto_autonomous_enabled = equities, crypto
 
     # ---- Keep-awake (caffeinate) -------------------------------------------
 
@@ -225,11 +233,11 @@ class TradingScheduler:
                 await self._tick()
             except asyncio.CancelledError:
                 break
-            except Exception:
+            except Exception as exc:
                 logger.exception("Scheduler tick error")
-                self.last_error = str(type(1).__name__)
+                self.last_error = type(exc).__name__
                 self.consecutive_failures += 1
-                self._save_autonomous_state()
+                self._pause('Scheduler health check failed', stop_trader=True)
                 await asyncio.sleep(5)
                 continue
 
@@ -312,8 +320,7 @@ class TradingScheduler:
 
         # ---- market is OPEN — safety gates ----
         if not await self._all_safety_gates_pass():
-            if self.state != "paused":
-                self._pause("Safety gate failed", stop_trader=True)
+            self._pause(self.state_reason or 'Safety gate failed', stop_trader=True)
             return
 
         if not self.trader.running:
@@ -353,27 +360,38 @@ class TradingScheduler:
 
     async def _auto_backup(self, now: datetime) -> None:
         """Backup the operational database (hourly, rotate old copies)."""
-        import shutil
-        db_path = os.path.join(
-            os.path.dirname(__file__), "..", "..", "paper_trading.db"
-        )
-        if not os.path.exists(db_path):
+        db_path = make_url(settings.DATABASE_URL).database
+        if not db_path or not Path(db_path).is_file():
             return
-        os.makedirs(self.BACKUP_DIR, exist_ok=True)
-        ts = now.strftime("%Y%m%d_%H%M%S")
-        backup_path = os.path.join(self.BACKUP_DIR, f"paper_trading.db.{ts}.bak")
         try:
-            shutil.copy2(db_path, backup_path)
+            await asyncio.to_thread(self._backup_sqlite, Path(db_path), now)
             self._last_backup = now
-            # Rotate: keep last 50
-            files = sorted(
-                [f for f in os.listdir(self.BACKUP_DIR) if f.startswith("paper_trading.db.")],
-                reverse=True,
-            )
-            for old in files[50:]:
-                os.remove(os.path.join(self.BACKUP_DIR, old))
-        except Exception as e:
-            logger.warning("Auto-backup failed: %s", e)
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning('Auto-backup failed: %s', exc)
+
+    def _backup_sqlite(self, source: Path, now: datetime) -> None:
+        directory = Path(self.BACKUP_DIR)
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"paper_trading.db.{now.strftime('%Y%m%d_%H%M%S')}.bak"
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
+            temp = Path(file.name)
+        try:
+            deadline = time.monotonic() + 10
+
+            def check_deadline(*_):
+                if time.monotonic() > deadline:
+                    raise TimeoutError('SQLite backup timed out')
+
+            with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as src:
+                with closing(sqlite3.connect(temp)) as dst:
+                    src.backup(dst, pages=128, progress=check_deadline)
+                    if dst.execute('PRAGMA quick_check').fetchone() != ('ok',):
+                        raise sqlite3.DatabaseError('Backup failed integrity check')
+            os.replace(temp, target)
+            for old in sorted(directory.glob('paper_trading.db.*.bak'), reverse=True)[50:]:
+                old.unlink()
+        finally:
+            temp.unlink(missing_ok=True)
 
     # ---- Safety gates ------------------------------------------------------
 
@@ -386,10 +404,12 @@ class TradingScheduler:
                 self.state_reason = f"Upstox auth: {vr.get('message', 'unknown')}"
                 return False
 
-        if upstox_client.is_stale(STALE_THRESHOLD_S):
+        from app.data.market_stream import nse_stream
+        from app.engine.quote_safety import fresh
+        if not any(fresh(tick.exchange_ts, STALE_THRESHOLD_S) for tick in nse_stream.latest.values()):
             quotes = await upstox_client.get_market_quotes(SCAN_SYMBOLS[:3])
-            if not quotes:
-                self.state_reason = "No live quotes — Upstox may be down"
+            if not any(fresh(quote.get('exchange_timestamp'), STALE_THRESHOLD_S) for quote in quotes.values()):
+                self.state_reason = 'No recent NSE exchange timestamps'
                 return False
 
         if settings.MAX_POSITION_SIZE_PERCENT <= 0:
@@ -500,7 +520,7 @@ class TradingScheduler:
             "state_reason": self.state_reason,
             "autonomous_enabled": self.autonomous_enabled,
             "crypto_autonomous_enabled": self.crypto_autonomous_enabled,
-            "autonomous_persisted": self._load_autonomous_state(),
+            "autonomous_persisted": self._load_autonomous_state()[0],
             "trader_running": self.trader.running,
             "trader_paused": self.trader.paused,
             "trader_scan_count": self.trader.scan_count,

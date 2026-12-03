@@ -30,12 +30,12 @@ class Settings(BaseSettings):
     AI_KEEP_ALIVE: str = "-1"           # persistent model loading
 
     # Transaction Costs (decimals, not percent)
-    BRKERAGE_PERCENT: float = 0.05
-    SECV_TAX: float = 0.0001
-    STAMP_DUTY: float = 0.0003
+    NSE_DELIVERY_BROKERAGE: float = 20.0  # INR per executed delivery order
+    SECV_TAX: float = 0.001
+    STAMP_DUTY: float = 0.00015
     GST_PERCENT: float = 0.18
-    EXCHANGE_CHGS: float = 0.000325
-    SLTP_CHGS: float = 0.0001
+    EXCHANGE_CHGS: float = 0.0000297
+    SLTP_CHGS: float = 0.000001
 
     # Risk Limits
     MAX_POSITION_SIZE_PERCENT: float = 10.0

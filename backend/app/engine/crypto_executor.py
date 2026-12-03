@@ -47,16 +47,6 @@ class CryptoExecutor:
             raise CryptoTransactionError('Quantity must be positive with at most eight decimal places') from exc
         quote = await kraken_client.get_quote(symbol)
         try:
-            bid, ask = dec(quote['bid']), dec(quote['ask'])
-            stamp = datetime.fromisoformat(quote['timestamp'])
-            valid = bid.is_finite() and ask.is_finite() and 0 < bid <= ask and (
-                -2 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= STALE_THRESHOLD_S)
-            if not valid:
-                raise ValueError
-        except (TypeError, KeyError, InvalidOperation, ValueError) as exc:
-            raise CryptoTransactionError(f'Missing, invalid or stale quote for {symbol}') from exc
-
-        try:
             await db.execute(text('BEGIN IMMEDIATE'))
             pf = (await db.scalars(select(CryptoPortfolio).where(CryptoPortfolio.is_active.is_(True)))).one_or_none()
             if pf is None:
@@ -71,8 +61,18 @@ class CryptoExecutor:
                     payload = previous.payload()
                     await db.rollback()
                     return dict(payload, success=True, message='Already executed')
-            if (datetime.now(timezone.utc) - stamp).total_seconds() > STALE_THRESHOLD_S:
-                raise CryptoTransactionError('Quote aged out while waiting for execution')
+            try:
+                bid, ask = dec(quote['bid']), dec(quote['ask'])
+                stamp = datetime.fromisoformat(quote['timestamp'])
+                if not (bid.is_finite() and ask.is_finite() and 0 < bid <= ask and
+                        -2 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= STALE_THRESHOLD_S):
+                    raise ValueError
+            except (TypeError, KeyError, InvalidOperation, ValueError) as exc:
+                raise CryptoTransactionError(f'Missing, invalid or stale quote for {symbol}') from exc
+            if is_autonomous:
+                from app.engine.scheduler import scheduler
+                if not scheduler.crypto_autonomous_enabled:
+                    raise CryptoTransactionError('Autonomous crypto execution is disabled')
             if is_autonomous and side == 'buy':
                 hurdle = ask * (1 + TAKER_FEE) / (bid * (1 - TAKER_FEE)) - 1
                 try:
