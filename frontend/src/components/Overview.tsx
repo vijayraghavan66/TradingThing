@@ -36,7 +36,7 @@ function StatCard({ label, value, sub, icon: Icon, trend }: {
 export default function Overview({ eng }: { eng?: any }) {
   const { portfolio, positions, totalEquity } = usePortfolio()
   const p = portfolio
-  const todayPnl = p ? (p.unrealized_pnl || 0) : 0 // approximate
+  const unrealizedPnl = p?.unrealized_pnl ?? 0
 
   return (
     <div className="space-y-6">
@@ -51,11 +51,11 @@ export default function Overview({ eng }: { eng?: any }) {
         />
         <StatCard label="Available Cash" value={`₹${p?.cash_balance?.toLocaleString("en-IN") ?? "0"}`} icon={DollarSign} />
         <StatCard
-          label="Today's P&L"
-          value={`₹${todayPnl.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`}
-          sub={p ? `${totalEquity > 0 ? ((todayPnl / totalEquity) * 100).toFixed(2) : "0.00"}%` : undefined}
+          label="Unrealized P&L"
+          value={`₹${unrealizedPnl.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`}
+          sub={p ? `${totalEquity > 0 ? ((unrealizedPnl / totalEquity) * 100).toFixed(2) : "0.00"}%` : undefined}
           icon={TrendingUp}
-          trend={todayPnl > 0 ? "up" : todayPnl < 0 ? "down" : "flat"}
+          trend={unrealizedPnl > 0 ? "up" : unrealizedPnl < 0 ? "down" : "flat"}
         />
         <StatCard
           label="Realized P&L"

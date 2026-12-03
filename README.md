@@ -135,3 +135,16 @@ npm test
 ## License
 
 MIT License - See LICENSE file for details
+
+## Crypto ledger, market selection and live experiments
+
+- **Overview → Overview market** switches between the INR NSE dashboard and USD Kraken dashboard. Crypto fills, valuation and reconciliation are available at `GET /api/crypto/trades` and `GET /api/crypto/portfolio`. The crypto fill ledger starts at the migration; it does not synthesize old fills from historical counters. The executor records the fill and portfolio changes in one SQLite write transaction. Paper buys cross the ask, sells cross the bid, and the 0.40% per-side fee is a conservative Kraken Pro spot base-tier assumption, not a user-specific fee quote. A legacy confidence score is not an expected return and cannot satisfy the autonomous entry cost gate.
+- **Strategies → Live experimental portfolios** shows persisted profiles, decisions and two isolated books in `backend/shadow.db` (override with `SHADOW_DB`). Enable experiments individually. Disabling experimental entries does not disable risk exits. Event samples warm up on each process start; a strategy requires at least 30 completed sample buckets. Missing prices do not trigger simulated fills. Experimental promotion records are review metadata only and never modify the operational engine.
+- **Research:** `ml/research.py` explicitly labels the Binance USDT archive as a proxy, not Kraken USD validation. Backtests mark to observed prices, remove trades crossing evaluation boundaries, and keep class scores uncalibrated. Maker execution remains a simplified trade-through approximation; it cannot determine queue priority. Nothing in `ml/` is imported by live execution.
+- **Kronos:** Mini and Small ran on Apple MLX using 256 hourly BTC proxy bars and a 12-bar forecast. Three warm calls gave median latencies of 25.16 ms and 41.29 ms; peak process RSS was about 217 MiB and 245 MiB respectively. These are hardware checks, not evidence of trading edge. Kronos remains optional and is not deployed.
+
+### Release and data recovery
+
+Keep the existing `.next` directory until the candidate production build passes a real-browser smoke test on a different port. Save the current build before switching and restarting only the frontend LaunchAgent. For an online SQLite backup, use SQLite's `.backup` command, not a raw file copy, then run `PRAGMA integrity_check` on the backup. Never overwrite a running database with an older snapshot.
+
+Run `scripts/publish.sh --dry` to see the sanitized source diff. It stages tracked, approved paths in a disposable clean clone; it does not modify the operational repository or permanent mirror. `scripts/publish.sh` pushes to public `main` only from that disposable clone. Runtime data, credentials, model weights and operational history are not exported.

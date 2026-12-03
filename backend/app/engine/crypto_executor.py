@@ -1,212 +1,144 @@
-"""Crypto transaction executor — isolated from equities.
-
-Uses Kraken free public data (no API key needed).
-All values in USD; fractional quantities supported.
-Single serialised execution pipeline per portfolio.
-"""
-
-from __future__ import annotations
-
-import asyncio
+"""Long-only USD paper execution with a transactional fill ledger."""
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
 
-from app.core.logging import get_logger
-from app.data.kraken_provider import KRAKEN_SYMBOLS, kraken_client, MAKER_FEE, TAKER_FEE
+from app.data.kraken_provider import KRAKEN_SYMBOLS, kraken_client
+from app.models.crypto_fill import CryptoFill
 from app.models.crypto_portfolio import CryptoPortfolio
 from app.models.crypto_position import CryptoPosition
 
-logger = get_logger(__name__)
-
-_ROUND = lambda v: round(v, 8)
-_ROUND2 = lambda v: round(v, 2)
-
 MAX_POSITIONS = 5
-DEFAULT_POSITION_PCT = 10.0
+# Conservative Kraken Pro spot base-tier simulation; not account-specific.
+TAKER_FEE = Decimal('0.004')
+CENT = Decimal('0.01')
 STALE_THRESHOLD_S = 60
 
 
+def money(value):
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def dec(value):
+    return Decimal(str(value))
+
+
+def basis(position):
+    return money(dec(position.quantity) * dec(position.average_price) + dec(position.entry_transaction_cost))
+
+
 class CryptoTransactionError(Exception):
-    def __init__(self, message: str, status_code: int = 400):
-        self.message = message
-        self.status_code = status_code
+    def __init__(self, message, status_code=400):
+        self.message, self.status_code = message, status_code
         super().__init__(message)
 
 
 class CryptoExecutor:
-    """Atomic execution pipeline for crypto paper trading."""
+    async def execute(self, db, *, symbol, side, quantity, is_autonomous=False,
+                      expected_return=None, request_id=None):
+        if symbol not in KRAKEN_SYMBOLS or side not in ('buy', 'sell'):
+            raise CryptoTransactionError('Invalid symbol or side')
+        try:
+            qty = dec(quantity)
+            if not qty.is_finite() or not 0 < qty <= 10**10 or qty != qty.quantize(Decimal('0.00000001')):
+                raise ValueError
+        except (InvalidOperation, ValueError) as exc:
+            raise CryptoTransactionError('Quantity must be positive with at most eight decimal places') from exc
+        quote = await kraken_client.get_quote(symbol)
+        try:
+            bid, ask = dec(quote['bid']), dec(quote['ask'])
+            stamp = datetime.fromisoformat(quote['timestamp'])
+            valid = bid.is_finite() and ask.is_finite() and 0 < bid <= ask and (
+                -2 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= STALE_THRESHOLD_S)
+            if not valid:
+                raise ValueError
+        except (TypeError, KeyError, InvalidOperation, ValueError) as exc:
+            raise CryptoTransactionError(f'Missing, invalid or stale quote for {symbol}') from exc
 
-    _locks: Dict[int, asyncio.Lock] = {}
-
-    # ---- fee calculation ---------------------------------------------------
-    @staticmethod
-    def taker_fee(fill_value: float) -> float:
-        """Kraken spot taker fee: 0.26 %.
-        
-        The bid/ask spread is implicit in the fill price —
-        no separate spread cost is added to avoid double-counting.
-        """
-        return _ROUND2(fill_value * TAKER_FEE)
-
-    # ---- execute -----------------------------------------------------------
-    async def execute(
-        self,
-        db: AsyncSession,
-        *,
-        symbol: str,
-        side: str,
-        quantity: float,
-        is_autonomous: bool = False,
-    ) -> Dict[str, Any]:
-        """Execute a crypto paper trade atomically."""
-        if symbol not in KRAKEN_SYMBOLS:
-            raise CryptoTransactionError(f"Unknown crypto symbol: {symbol}")
-
-        pid = await self._resolve_portfolio_id(db)
-        lock = self._get_lock(pid)
-        async with lock:
-            return await self._execute_locked(db, pid, symbol, side, quantity, is_autonomous)
-
-    async def _execute_locked(
-        self, db, pid: int, symbol: str, side: str, quantity: float, is_autonomous: bool,
-    ) -> Dict[str, Any]:
-        # ---- price (fetch fresh if stale) ----
-        if kraken_client.is_stale(STALE_THRESHOLD_S):
-            await kraken_client.get_quotes([symbol])
-        q = await kraken_client.get_quote(symbol)
-        if not q:
-            raise CryptoTransactionError(f"No price for {symbol}")
-
-        # ---- portfolio ----
-        result = await db.execute(select(CryptoPortfolio).where(CryptoPortfolio.id == pid))
-        pf = result.scalars().one_or_none()
-        if not pf:
-            raise CryptoTransactionError("Crypto portfolio not found", 500)
-
-        # ---- existing positions ----
-        result = await db.execute(select(CryptoPosition).where(CryptoPosition.portfolio_id == pid))
-        all_positions: list = list(result.scalars().all())
-        existing = next((p for p in all_positions if p.symbol == symbol), None)
-
-        # ---- price ----
-        q = await kraken_client.get_quote(symbol)
-        if not q:
-            raise CryptoTransactionError(f"No price for {symbol}")
-
-        bid = q["bid"]
-        ask = q["ask"]
-
-        # ---- side-specific invariants ----
-        if side == "buy":
-            if existing is not None and existing.quantity > 0:
-                raise CryptoTransactionError(f"Already holding {symbol}", status_code=409)
-            if len([p for p in all_positions if p.quantity > 0]) >= MAX_POSITIONS:
-                raise CryptoTransactionError(f"Max {MAX_POSITIONS} positions")
-            fill_price = ask  # buy at ask (bid/ask spread implicit here)
-        elif side == "sell":
-            if not existing or existing.quantity <= 0:
-                raise CryptoTransactionError(f"No {symbol} position to sell")
-            sell_qty = min(quantity, existing.quantity)
-            fill_price = bid  # sell at bid (bid/ask spread implicit here)
-            quantity = sell_qty
-        else:
-            raise CryptoTransactionError(f"Unknown side: {side}")
-
-        fill_value = _ROUND2(quantity * fill_price)
-        txn_cost = _ROUND2(self.taker_fee(fill_value))
-
-        # ---- cash check ----
-        if side == "buy":
-            total = _ROUND2(fill_value + txn_cost)
-            if total > pf.cash_balance:
-                raise CryptoTransactionError(
-                    f"Insufficient USD: need ${total:.2f}, have ${pf.cash_balance:.2f}"
-                )
-
-        # ---- mutate ----
-        if side == "buy":
-            pf.cash_balance = _ROUND2(pf.cash_balance - fill_value - txn_cost)
-            pf.total_entry_costs = _ROUND2(pf.total_entry_costs + txn_cost)
-
-            if existing:
-                old_qty = existing.quantity
-                old_avg = existing.average_price
-                existing.quantity = _ROUND(old_qty + quantity)
-                existing.average_price = _ROUND((old_avg * old_qty + fill_price * quantity) / existing.quantity) if existing.quantity > 0 else fill_price
-                existing.entry_transaction_cost = _ROUND2(existing.entry_transaction_cost + txn_cost)
-            else:
-                existing = CryptoPosition(
-                    portfolio_id=pid,
-                    symbol=symbol,
-                    quantity=_ROUND(quantity),
-                    average_price=fill_price,
-                    entry_transaction_cost=txn_cost,
-                    current_price=fill_price,
-                    market_value=_ROUND2(quantity * fill_price),
-                    unrealized_pnl=-txn_cost,
-                    unrealized_pnl_percent=_ROUND2(-txn_cost / (quantity * fill_price) * 100) if quantity > 0 else 0.0,
-                )
-                db.add(existing)
+        try:
+            await db.execute(text('BEGIN IMMEDIATE'))
+            pf = (await db.scalars(select(CryptoPortfolio).where(CryptoPortfolio.is_active.is_(True)))).one_or_none()
+            if pf is None:
+                pf = CryptoPortfolio(initial_capital=1000, cash_balance=1000)
+                db.add(pf)
                 await db.flush()
-
-        else:  # sell
-            pf.cash_balance = _ROUND2(pf.cash_balance + fill_value - txn_cost)
-            pf.total_exit_costs = _ROUND2(pf.total_exit_costs + txn_cost)
-            pf.total_trades += 1
-
-            # P&L
-            cb = existing.cost_basis()
-            remaining_ratio = quantity / existing.quantity if existing.quantity > 0 else 0
-            allocated_cb = _ROUND2(cb * remaining_ratio)
-            pnl = _ROUND2(fill_value - txn_cost - allocated_cb)
-            pf.realized_pnl = _ROUND2(pf.realized_pnl + pnl)
-
-            existing.quantity = _ROUND(existing.quantity - quantity)
-            if existing.quantity <= 1e-8:
-                await db.delete(existing)
+            if request_id:
+                previous = (await db.scalars(select(CryptoFill).filter_by(portfolio_id=pf.id, request_id=request_id))).one_or_none()
+                if previous:
+                    if (previous.symbol, previous.side, dec(previous.quantity)) != (symbol, side, qty):
+                        raise CryptoTransactionError('Request ID already used for another order', 409)
+                    payload = previous.payload()
+                    await db.rollback()
+                    return dict(payload, success=True, message='Already executed')
+            if (datetime.now(timezone.utc) - stamp).total_seconds() > STALE_THRESHOLD_S:
+                raise CryptoTransactionError('Quote aged out while waiting for execution')
+            if is_autonomous and side == 'buy':
+                hurdle = ask * (1 + TAKER_FEE) / (bid * (1 - TAKER_FEE)) - 1
+                try:
+                    edge = dec(expected_return)
+                except (InvalidOperation, ValueError):
+                    edge = Decimal('NaN')
+                if not edge.is_finite() or edge <= hurdle:
+                    raise CryptoTransactionError('Autonomous entry lacks expected edge above spread and round-trip fees')
+            positions = list(await db.scalars(select(CryptoPosition).filter_by(portfolio_id=pf.id)))
+            position = next((p for p in positions if p.symbol == symbol), None)
+            price = ask if side == 'buy' else bid
+            notional = money(qty * price)
+            if notional <= 0:
+                raise CryptoTransactionError('Order notional below one cent')
+            fee = money(notional * TAKER_FEE)
+            cash = dec(pf.cash_balance)
+            pnl = None
+            if side == 'buy':
+                if position:
+                    raise CryptoTransactionError(f'Already holding {symbol}', 409)
+                if len(positions) >= MAX_POSITIONS or notional + fee > cash:
+                    raise CryptoTransactionError('Position or cash limit exceeded')
+                pf.cash_balance = float(money(cash - notional - fee))
+                pf.total_entry_costs = float(money(dec(pf.total_entry_costs) + fee))
+                position = CryptoPosition(portfolio_id=pf.id, symbol=symbol, quantity=float(qty),
+                                          average_price=float(price), entry_transaction_cost=float(fee))
+                db.add(position)
+                positions.append(position)
             else:
-                existing.entry_transaction_cost = _ROUND2(existing.entry_transaction_cost * (1 - remaining_ratio))
-                existing.current_price = fill_price
-                existing.market_value = _ROUND2(existing.quantity * fill_price)
-                rc = existing.cost_basis()
-                existing.unrealized_pnl = _ROUND2(existing.market_value - rc)
-                existing.unrealized_pnl_percent = _ROUND2(existing.unrealized_pnl / rc * 100) if rc > 0 else 0.0
-
-        pf.updated_at = datetime.now(timezone.utc)
-
-        # Recompute aggregate unrealized
-        result = await db.execute(select(CryptoPosition).where(CryptoPosition.portfolio_id == pid))
-        remaining = list(result.scalars().all())
-        total_unreal = _ROUND2(sum(
-            _ROUND2(p.quantity * p.current_price) - p.cost_basis()
-            for p in remaining
-        ))
-        pf.unrealized_pnl = total_unreal
-
-        await db.commit()
-        logger.info("CryptoTx: %s %s %.6f @ $%.2f fee=$%.2f", side, symbol, quantity, fill_price, txn_cost)
-        return {"success": True, "message": "Trade executed", "symbol": symbol, "side": side, "quantity": quantity, "price": fill_price, "fee": txn_cost}
-
-    # ---- helpers -----------------------------------------------------------
-    @staticmethod
-    def _get_lock(pid: int) -> asyncio.Lock:
-        if pid not in CryptoExecutor._locks:
-            CryptoExecutor._locks[pid] = asyncio.Lock()
-        return CryptoExecutor._locks[pid]
-
-    @staticmethod
-    async def _resolve_portfolio_id(db: AsyncSession) -> int:
-        result = await db.execute(select(CryptoPortfolio.id).where(CryptoPortfolio.is_active == True))
-        pid = result.scalars().first()
-        if pid is not None:
-            return pid
-        pf = CryptoPortfolio(initial_capital=1000.0, cash_balance=1000.0)
-        db.add(pf)
-        await db.flush()
-        return pf.id
+                if not position or qty > dec(position.quantity):
+                    raise CryptoTransactionError('Sell exceeds available holdings', 409)
+                old_basis = basis(position)
+                old_qty = dec(position.quantity)
+                remaining = old_qty - qty
+                pf.cash_balance = float(money(cash + notional - fee))
+                pf.total_exit_costs = float(money(dec(pf.total_exit_costs) + fee))
+                pf.total_trades += 1  # Preserve legacy completed-exit counter semantics.
+                if remaining:
+                    position.quantity = float(remaining)
+                    position.entry_transaction_cost = float(money(dec(position.entry_transaction_cost) * remaining / old_qty))
+                else:
+                    await db.delete(position)
+                    positions.remove(position)
+                pnl = money(notional - fee - old_basis + (basis(position) if remaining else 0))
+                pf.realized_pnl = float(money(dec(pf.realized_pnl) + pnl))
+            if position in positions:
+                position.current_price = float(bid)
+                position.market_value = float(money(dec(position.quantity) * bid))
+                position.unrealized_pnl = float(money(dec(position.market_value) - basis(position)))
+                position.unrealized_pnl_percent = float(money(dec(position.unrealized_pnl) / basis(position) * 100)) if basis(position) else 0
+            pf.unrealized_pnl = float(money(sum((dec(p.unrealized_pnl) for p in positions), Decimal(0))))
+            now = datetime.now(timezone.utc)
+            pf.updated_at = now
+            fill = CryptoFill(portfolio_id=pf.id, request_id=request_id, symbol=symbol, side=side,
+                              origin='autonomous' if is_autonomous else 'manual', quantity=str(qty), price=str(price),
+                              fee_cents=int(fee * 100), notional_cents=int(notional * 100),
+                              realized_cents=None if pnl is None else int(pnl * 100), quote_timestamp=stamp.isoformat(),
+                              quote_source=quote.get('source', 'kraken_rest'), filled_at=now.isoformat())
+            db.add(fill)
+            await db.flush()
+            payload = fill.payload()
+            await db.commit()
+            return dict(payload, success=True, message='Trade executed')
+        except BaseException:
+            await db.rollback()
+            raise
 
 
 crypto_executor = CryptoExecutor()

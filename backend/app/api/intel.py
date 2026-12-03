@@ -21,13 +21,13 @@ async def profiles(): return {"profiles": PROFILES, "round_trip_cost": {"crypto"
 async def models():
     return {"models": [
         {"name": "deterministic", "status": "experimental", "note": "unvalidated forward"},
-        {"name": "lightgbm", "status": "experimental-not-deployed", "note": "no net edge in walk-forward (ml/research.py)", "infer_ms_p50": 0.2},
+        {"name": "lightgbm", "status": "experimental-not-deployed", "note": "no net edge in walk-forward (ml/research.py)", "infer_ms_p50": 0.2, "benchmark_scope": "historical standalone benchmark"},
         {"name": "catboost", "status": "experimental-not-deployed", "note": "no net edge in walk-forward"},
-        {"name": "kronos-mlx", "status": "not-evaluated", "note": "not benchmarked"}]}
+        {"name": "kronos-mlx", "status": "experimental-not-deployed", "note": "M5 12-bar inference only; no forward-performance validation", "mini_warm_p50_ms": 25.16, "small_warm_p50_ms": 41.29}]}
 
 @router.get("/shadow")
 async def shadow(): 
-    b = book(); return [b.summary(n[0], {}) for n in b.db.execute("select name from portfolios")]
+    return await asyncio.to_thread(snapshot)
 
 @router.post("/shadow/{name}/promote-request")
 async def promote_req(name: str):
@@ -36,3 +36,80 @@ async def promote_req(name: str):
 
 @router.post("/shadow/{name}/promote")
 async def promote(name: str, confirm: bool = False): return book().promote(name, confirm)
+
+
+# Lifetime is owned by the FastAPI scheduler lifecycle, not by a browser.
+import asyncio
+from typing import Literal
+from pydantic import BaseModel
+from app.core.logging import get_logger
+from app.intel.runner import ShadowRunner
+
+logger = get_logger(__name__)
+_runners = {}
+_tasks = []
+
+
+async def _maintain_kraken(client, symbols):
+    while True:
+        if not client.ws_connected and not (client._ws_task and not client._ws_task.done()):
+            try:
+                await client.connect_websocket(symbols)
+            except Exception:
+                logger.exception('Unable to establish Kraken shadow feed')
+        await asyncio.sleep(30)
+
+
+async def start_shadow():
+    from app.data.kraken_provider import DISPLAY_SYMBOLS, kraken_client
+    from app.data.market_stream import crypto_stream, nse_stream
+    from app.engine.auto_trader import SCAN_SYMBOLS
+    from app.main import ensure_nse_poller
+    for market, stream, symbols in (('crypto', crypto_stream, DISPLAY_SYMBOLS), ('nse', nse_stream, SCAN_SYMBOLS)):
+        runner = ShadowRunner(book(), market, stream, symbols)
+        _runners[market] = runner
+        _tasks.append(asyncio.create_task(runner.run()))
+    ensure_nse_poller(SCAN_SYMBOLS)
+    _tasks.append(asyncio.create_task(_maintain_kraken(kraken_client, DISPLAY_SYMBOLS)))
+
+
+async def stop_shadow():
+    for task in _tasks:
+        task.cancel()
+    await asyncio.gather(*_tasks, return_exceptions=True)
+    _tasks.clear()
+    _runners.clear()
+
+
+class ShadowConfig(BaseModel):
+    profile: Literal['scalping', 'intraday', 'swing']
+    strategy: Literal['momentum', 'mean_reversion', 'breakout', 'ema_rsi']
+    enabled: bool
+
+
+@router.put('/shadow/{name}/config')
+async def configure_shadow(name: str, config: ShadowConfig):
+    try:
+        await asyncio.to_thread(book().configure, name, config.profile, config.strategy, config.enabled)
+    except KeyError:
+        raise HTTPException(404, 'Unknown experimental portfolio')
+    return config
+
+
+def snapshot():
+    b = book()
+    rows = []
+    for market in ('nse', 'crypto'):
+        runner = _runners.get(market)
+        for name, profile, strategy, enabled in b.configurations(market):
+            marks = dict(runner.marks) if runner else {}
+            prices = {s: v[0] for s, v in marks.items()}
+            now = time.time()
+            with b.lock:
+                positions = b.open_positions(name)
+                rows.append(dict(b.summary(name, prices), profile=profile, strategy=strategy, enabled=bool(enabled),
+                                 accepted_events=runner.events if runner else 0,
+                                 stale_positions=[s for s in positions if s not in marks or now - marks[s][1] > 60],
+                                 decisions=[v for (n, _), v in dict(runner.last_signals).items() if n == name] if runner else [],
+                                 fills=b.fills(name)))
+    return rows

@@ -10,7 +10,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -91,3 +91,7 @@ portfolio.db*
 # Reports (may contain P&L data)
 reports/*.json
 backend/shadow.db*
+
+frontend/.next-*/
+ml/catboost_info/
+backend/.caffeinate.pid

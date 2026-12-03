@@ -61,6 +61,7 @@ export default function CandlestickChart({
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null)
   const markerSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const tickLineSeriesRef = useRef<ISeriesApi<'Line'> | null>(null)
+  const lastTickTimeRef = useRef(0)
   const tickQueueRef = useRef<PendingTick | null>(null)
   const rafIdRef = useRef<number | null>(null)
   const animIdRef = useRef<number | null>(null)
@@ -125,9 +126,11 @@ export default function CandlestickChart({
     if (!tick || !candleSeriesRef.current) return
 
     const price = tick.price
+    const normTs = normaliseTime(tick.timestamp)
+    if (normTs === null || normTs < lastTickTimeRef.current || !Number.isFinite(price) || price <= 0) return
+    lastTickTimeRef.current = normTs
     setLastPrice(price)
     if (tick.source) setDataSource(tick.source)
-    const normTs = normaliseTime(tick.timestamp)
     if (normTs !== null && !isNaN(normTs)) {
       setLastUpdate(new Date(normTs * 1000).toISOString())
     }
@@ -154,7 +157,9 @@ export default function CandlestickChart({
       const startP = Number(priceLine.options().price) || price
       const duration = 180
       const startTime = performance.now()
+      const owner = chartRef.current
       const animatePriceLine = () => {
+        if (chartRef.current !== owner || document.hidden) { animIdRef.current = null; return }
         const elapsed = performance.now() - startTime
         const t = Math.min(elapsed / duration, 1.0)
         const eased = 1 - Math.pow(1 - t, 3)
@@ -177,7 +182,7 @@ export default function CandlestickChart({
     // ---- Authoritative candle update: exchange time -> timeframe bucket (see lib/candles) ----
     const series = candleSeriesRef.current
     const lastC = lastCandleRef.current
-    const evSec = normTs ?? Math.floor(Date.now() / 1000)
+    const evSec = normTs
     const next = applyTick(lastC, price, evSec, chartInterval, isCrypto)
     if (!next) return
     lastCandleRef.current = next
@@ -201,6 +206,7 @@ export default function CandlestickChart({
     setTickCount(0); setTps(0); setIngestLatencyMs(null)
     tickTimesRef.current = []
     lastCandleRef.current = null
+    lastTickTimeRef.current = 0
 
     const w = chartContainerRef.current.clientWidth
     const chart = createChart(chartContainerRef.current, {
@@ -254,10 +260,12 @@ export default function CandlestickChart({
     })
     ;(chart as any)._priceLine = priceLine
 
+    const controller = new AbortController()
     const load = async () => {
       setLoading(true); setError('')
       try {
         const data = await getHistoricalData(symbol, chartPeriod, chartInterval)
+        if (controller.signal.aborted) return
         setDataSource(data.source || 'unknown')
         if (data.data?.length) {
           const unique = dedupeCandles(data.data)
@@ -281,21 +289,29 @@ export default function CandlestickChart({
         }
         // trade markers
         try {
-          const tr = await fetch(`${apiUrl}/analytics/trades?symbol=${encodeURIComponent(symbol)}`)
+          const tr = await fetch(`${apiUrl}/${isCrypto ? "crypto" : "analytics"}/trades?symbol=${encodeURIComponent(symbol)}`, { signal: controller.signal })
+          if (!tr.ok) throw new Error(`Trade history HTTP ${tr.status}`)
           const td = await tr.json(); const trades = td?.trades || []
+          if (controller.signal.aborted) return
           const st = Array.isArray(trades) ? trades.filter((t: any) => t.symbol === symbol) : []
-          if (st.length) {
-            mSeries.setMarkers(st.map((t: any) => ({
-              time: bucketStart(normalizeTime(t.filled_at || t.timestamp) as number, chartInterval, isCrypto) as Time,
+          const available = new Set(candleSeries.data().map(bar => bar.time))
+          const markers = st.flatMap((t: any) => {
+            const stamp = normalizeTime(t.filled_at || t.timestamp)
+            if (stamp == null) return []
+            const time = bucketStart(stamp, chartInterval, isCrypto) as Time
+            if (!available.has(time)) return []
+            return [{
+              time,
               position: (t.side === 'buy' ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
               color: t.side === 'buy' ? colors.markerBuy : colors.markerSell,
               shape: (t.side === 'buy' ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
               text: `${t.side?.toUpperCase() || ''} ${t.quantity || ''}`, size: 2,
-            })))
-          }
-        } catch (err) { console.error('trade marker load failed', err) }
-      } catch (e: any) { setError(e.message || 'Failed') }
-      finally { setLoading(false) }
+            }]
+          }).sort((a: any, b: any) => Number(a.time) - Number(b.time))
+          if (markers.length) mSeries.setMarkers(markers)
+        } catch (err) { if (!controller.signal.aborted) console.error('trade marker load failed', err) }
+      } catch (e: any) { if (!controller.signal.aborted) setError(e.message || 'Failed') }
+      finally { if (!controller.signal.aborted) setLoading(false) }
     }
     load()
 
@@ -310,7 +326,18 @@ export default function CandlestickChart({
     })
     ro.observe(chartContainerRef.current)
 
-    return () => { ro.disconnect(); chart.remove(); chartRef.current = null }
+    return () => {
+      controller.abort()
+      ro.disconnect()
+      for (const id of [rafIdRef.current, animIdRef.current]) if (id !== null) cancelAnimationFrame(id)
+      rafIdRef.current = animIdRef.current = null
+      tickQueueRef.current = null
+      candleSeriesRef.current = markerSeriesRef.current = null
+      tickLineSeriesRef.current = null
+      volumeSeriesRef.current = null
+      chartRef.current = null
+      chart.remove()
+    }
   }, [symbol, chartPeriod, chartInterval, chartKey])  // colors NOT in deps — handled below
 
   // Tick-line visibility — apply immediately without rebuild
@@ -339,8 +366,9 @@ export default function CandlestickChart({
   // ---- Live SSE — requestAnimationFrame-batched, tab-aware ----
   useEffect(() => {
     let stopped = false
+    let retry: ReturnType<typeof setTimeout> | undefined
     const connect = () => {
-      if (stopped) return
+      if (stopped || document.hidden || esRef.current) return
       const es = new EventSource(`${apiUrl}/system/price-stream?symbols=${encodeURIComponent(symbol)}`)
       esRef.current = es
       es.onmessage = (event) => {
@@ -354,7 +382,7 @@ export default function CandlestickChart({
       }
       es.onerror = () => {
         es.close(); esRef.current = null
-        if (!stopped) setTimeout(connect, 5000)
+        if (!stopped) retry = setTimeout(connect, 5000)
       }
     }
     connect()
@@ -371,6 +399,7 @@ export default function CandlestickChart({
 
     return () => {
       stopped = true
+      clearTimeout(retry)
       document.removeEventListener('visibilitychange', onVis)
       esRef.current?.close(); esRef.current = null
       if (rafIdRef.current !== null) { cancelAnimationFrame(rafIdRef.current); rafIdRef.current = null }

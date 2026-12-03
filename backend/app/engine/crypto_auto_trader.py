@@ -314,8 +314,8 @@ class CryptoAutoTrader:
                             logger.debug("Reject %s BUY — symbol data stale", sym)
                             continue
                         if price > 0:
-                            await self._execute_buy(db, portfolio, sym, price)
-                            self.trades_placed += 1
+                            if await self._execute_buy(db, portfolio, sym, price):
+                                self.trades_placed += 1
                             can_open = len(position_symbols) < CRYPTO_MAX_POSITIONS - 1
                             # Refresh
                             result2 = await db.execute(
@@ -325,7 +325,7 @@ class CryptoAutoTrader:
 
     # ---- buy / sell --------------------------------------------------------
 
-    async def _execute_buy(self, db, portfolio: CryptoPortfolio, symbol: str, price: float) -> None:
+    async def _execute_buy(self, db, portfolio: CryptoPortfolio, symbol: str, price: float) -> bool | None:
         max_usd = portfolio.cash_balance * (CRYPTO_POSITION_SIZE_PCT / 100)
         qty = max_usd / price if price > 0 else 0
         if qty <= 0:
@@ -350,6 +350,7 @@ class CryptoAutoTrader:
                               result.get("realized_pnl"))
             if result.get("success"):
                 logger.info("✅ CRYPTO-AUTO-BUY filled: %.6f %s", qty, symbol)
+                return True
             else:
                 logger.warning("❌ CRYPTO-AUTO-BUY rejected: %s — %s", symbol, result.get("message"))
         except CryptoTransactionError as e:

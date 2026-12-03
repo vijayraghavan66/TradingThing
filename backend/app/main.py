@@ -46,11 +46,24 @@ async def lifespan(app: FastAPI):
     # Scheduler always runs — tracks market state, heartbeats, auto-backups.
     # Trading only executes when autonomous_enabled is True AND all gates pass.
     from app.engine.scheduler import scheduler
+    import os
+    if os.environ.get("PYTEST_RUNNING") == "1":
+        yield
+        return
     await scheduler.start()
-    logger.info("TradingScheduler running (autonomous DISABLED)")
-    yield
-    await scheduler.stop()
-    logger.info("Shutting down")
+    from app.api.intel import start_shadow, stop_shadow
+    try:
+        await start_shadow()
+        yield
+    finally:
+        await stop_shadow()
+        if _nse_poller_task:
+            _nse_poller_task.cancel()
+            await asyncio.gather(_nse_poller_task, return_exceptions=True)
+        from app.data.kraken_provider import kraken_client
+        await scheduler.stop()
+        await kraken_client.disconnect_websocket()
+        logger.info("Shutting down")
 
 
 app = FastAPI(
@@ -131,14 +144,23 @@ async def _nse_rest_poller() -> None:
                         if ltp is None:
                             continue
                         ltp = float(ltp)
-                        if _nse_last_price.get(sym) == ltp:
+                        identity = (ltp, q.get("exchange_timestamp"))
+                        if _nse_last_price.get(sym) == identity:
                             continue
-                        _nse_last_price[sym] = ltp
+                        _nse_last_price[sym] = identity
                         await nse_stream.ingest(sym, ltp, source="upstox_rest_quote",
                                                 provider_ts=t0, exchange_ts=_exch_iso(q.get("exchange_timestamp")))
         except Exception as exc:  # logged, never swallowed
             logger.warning("NSE REST poller error: %s", exc)
         await asyncio.sleep(2.0)
+
+
+def ensure_nse_poller(symbols):
+    global _nse_poller_task
+    for symbol in symbols:
+        _nse_wanted[symbol] = _nse_wanted.get(symbol, 0) + 1
+    if _nse_poller_task is None or _nse_poller_task.done():
+        _nse_poller_task = asyncio.create_task(_nse_rest_poller())
 
 
 def _exch_iso(v):

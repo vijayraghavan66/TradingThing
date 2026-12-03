@@ -162,3 +162,49 @@ class TestCryptoDatabaseIsolation:
         assert p["cash_balance"] == INITIAL_USD
         assert data["positions"] == []
         assert p["unrealized_pnl"] == 0.0
+
+
+@pytest.fixture
+def crypto_quote(monkeypatch):
+    from datetime import datetime, timezone
+    from app.data.kraken_provider import kraken_client
+    prices = dict(bid=99, ask=100)
+    async def quote(symbol):
+        return dict(prices, timestamp=datetime.now(timezone.utc).isoformat(), source='kraken_rest')
+    monkeypatch.setattr(kraken_client, 'get_quote', quote)
+    async def quotes(symbols):
+        return {symbol: await quote(symbol) for symbol in symbols}
+    monkeypatch.setattr(kraken_client, 'get_quotes', quotes)
+    return prices
+
+
+async def test_crypto_ledger_atomic_and_exact(client, crypto_quote):
+    import asyncio
+    order = dict(symbol='BTC/USD', side='buy', quantity='1.00000000')
+    a, b = await asyncio.gather(*(client.post('/api/crypto/orders', json=dict(order, request_id=key)) for key in ('a', 'b')))
+    assert sorted((a.status_code, b.status_code)) == [200, 409]
+    fill = next(r.json() for r in (a, b) if r.status_code == 200)
+    assert fill['fee'] == 0.40
+    repeat = await client.post('/api/crypto/orders', json=dict(order, request_id='a' if a.status_code == 200 else 'b'))
+    assert repeat.json()['id'] == fill['id']
+    mark = (await _crypto_portfolio(client))['portfolio']
+    assert (mark['cash_balance'], mark['total_equity'], mark['unrealized_pnl']) == (899.6, 998.6, -1.4)
+    for qty in ('0.30', '0.70'):
+        r = await client.post('/api/crypto/orders', json=dict(order, side='sell', quantity=qty))
+        assert r.status_code == 200, r.text
+    mark = (await _crypto_portfolio(client))['portfolio']
+    assert mark['cash_balance'] == mark['total_equity'] == 998.2
+    assert mark['net_pnl'] == mark['realized_pnl'] == -1.8
+    assert mark['unrealized_pnl'] == mark['reconciliation_difference'] == 0
+    trades = (await client.get('/api/crypto/trades')).json()
+    assert [t['side'] for t in trades['trades']] == ['sell', 'sell', 'buy']
+
+
+async def test_unvalidated_autonomous_entry_is_rejected(crypto_quote):
+    from app.engine.crypto_executor import crypto_executor, CryptoTransactionError
+    from app.models.base import AsyncSessionLocal
+    async with AsyncSessionLocal() as db:
+        for edge in (None, 0.005):
+            with pytest.raises(CryptoTransactionError, match='round-trip fees'):
+                await crypto_executor.execute(db, symbol='BTC/USD', side='buy', quantity=1,
+                                              is_autonomous=True, expected_return=edge)

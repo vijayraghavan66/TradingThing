@@ -279,7 +279,13 @@ class KrakenProvider:
     # ------------------------------------------------------------------
     # WebSocket — real-time ticker streaming
     # ------------------------------------------------------------------
-    async def connect_websocket(
+    async def connect_websocket(self, symbols=None):
+        if not hasattr(self, '_connect_lock'):
+            self._connect_lock = asyncio.Lock()
+        async with self._connect_lock:
+            return await self._connect_websocket(symbols)
+
+    async def _connect_websocket(
         self, symbols: Optional[List[str]] = None,
     ) -> bool:
         """Connect to Kraken V2 WebSocket and subscribe to ticker."""

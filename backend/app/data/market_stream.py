@@ -182,12 +182,13 @@ class MarketStream:
             try:
                 q.put_nowait(tick_dict)
             except asyncio.QueueFull:
+                self.metrics.ticks_dropped += 1
                 # Drop oldest to make room (favour freshness)
                 try:
                     q.get_nowait()
                     q.put_nowait(tick_dict)
                 except (asyncio.QueueEmpty, asyncio.QueueFull):
-                    self.metrics.ticks_dropped += 1
+                    _l.exception("Subscriber queue failed after overflow")
             except Exception:
                 dead.append(sub_id)
 

@@ -13,7 +13,7 @@ export default function SystemHealth() {
   const fetchHealth = useCallback(async () => {
     try {
       const [sysRes, wsRes, marketRes] = await Promise.all([
-        fetch(`${apiUrl}/system-status`).then(r => r.json()).catch(() => null),
+        fetch(`${apiUrl}/system/status`).then(r => r.json()).catch(() => null),
         fetch(`${apiUrl}/market/upstox/status`).then(r => r.json()).catch(() => null),
         fetch(`${apiUrl}/market/status`).then(r => r.json()).catch(() => null),
       ])

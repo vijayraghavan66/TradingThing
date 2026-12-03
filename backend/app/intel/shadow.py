@@ -10,16 +10,33 @@ def q(x): return D(x).quantize(Q, ROUND_HALF_UP)
 class ShadowBook:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.db.executescript("""
         create table if not exists portfolios(name text primary key, market text, capital text, cash text, fees text, realized text, created real);
         create table if not exists positions(name text, symbol text, qty text, entry text, entry_fee text, opened real, stop text, take text, peak text, primary key(name,symbol));
         create table if not exists fills(id integer primary key, name text, symbol text, side text, qty text, price text, fee text, pnl text, reason text, ts real, key text unique);
+        create table if not exists shadow_config(name text primary key, profile text, strategy text, enabled integer);
         create table if not exists promotion(strategy text primary key, status text, note text, ts real);
         """)
     def create(self, name, market, capital):
         with self.lock:
             self.db.execute("insert or ignore into portfolios values(?,?,?,?,?,?,?)", (name, market, str(D(capital)), str(D(capital)), "0", "0", time.time()))
+    def configure(self, name, profile, strategy, enabled):
+        with self.lock:
+            self._p(name)
+            self.db.execute("insert or replace into shadow_config values(?,?,?,?)", (name, profile, strategy, int(enabled)))
+
+    def configurations(self, market):
+        with self.lock:
+            return self.db.execute("""select p.name, coalesce(c.profile,'intraday'),
+                coalesce(c.strategy,'momentum'), coalesce(c.enabled,0)
+                from portfolios p left join shadow_config c on c.name=p.name where p.market=? order by p.name""", (market,)).fetchall()
+
+    def fills(self, name):
+        with self.lock:
+            return [dict(zip(('id','symbol','side','quantity','price','fee','pnl','reason','timestamp'), row))
+                    for row in self.db.execute("select id,symbol,side,qty,price,fee,pnl,reason,ts from fills where name=? order by id desc limit 100", (name,))]
+
     def _p(self, name):
         r = self.db.execute("select market,capital,cash,fees,realized from portfolios where name=?", (name,)).fetchone()
         if not r: raise KeyError(name)

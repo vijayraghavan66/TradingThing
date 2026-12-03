@@ -3,11 +3,13 @@
 import { useEffect, useState, useCallback } from "react"
 import { usePortfolio } from "@/contexts/PortfolioContext"
 import AppShell from "@/components/AppShell"
+import CryptoOverview from "@/components/CryptoOverview"
 import Overview from "@/components/Overview"
 import Markets from "@/components/Markets"
 import AIIntelligence from "@/components/AIIntelligence"
 import Positions from "@/components/Positions"
 import TradesView from "@/components/TradesView"
+import ExperimentalPortfolios from "@/components/ExperimentalPortfolios"
 import Strategies from "@/components/Strategies"
 import Backtesting from "@/components/Backtesting"
 import Reports from "@/components/Reports"
@@ -39,6 +41,7 @@ export default function Dashboard() {
     keepAwake: false,
     lastCryptoScan: null,
   })
+  const [market, setMarket] = useState<"nse" | "crypto">("nse")
   const [activeView, setActiveView] = useState<View>("overview")
 
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api"
@@ -86,20 +89,14 @@ export default function Dashboard() {
   const toggleNse = async () => {
     try {
       const res = await fetch(`${apiUrl}/auto-trader/toggle`, { method: "POST" })
-      const data = await res.json()
-      if (data?.running !== undefined) {
-        setEng(prev => ({ ...prev, nseAuto: data.running }))
-      }
+      if (res.ok) await fetchStatus()
     } catch (_) {}
   }
 
   const toggleCrypto = async () => {
     try {
       const res = await fetch(`${apiUrl}/crypto/auto-trader/toggle`, { method: "POST" })
-      const data = await res.json()
-      if (data?.running !== undefined) {
-        setEng(prev => ({ ...prev, cryptoAuto: data.running }))
-      }
+      if (res.ok) await fetchStatus()
     } catch (_) {}
   }
 
@@ -111,12 +108,19 @@ export default function Dashboard() {
       activeView={activeView}
       onNavigate={setActiveView}
     >
-      {activeView === "overview" && <Overview eng={eng} />}
+      {activeView === "overview" && <>
+        <label className="flex items-center gap-3 mb-3">Overview market
+          <select className="input-field" value={market} onChange={e => setMarket(e.target.value === "crypto" ? "crypto" : "nse")}>
+            <option value="nse">NSE · INR</option><option value="crypto">Kraken spot · USD</option>
+          </select>
+        </label>
+        {market === "nse" ? <Overview eng={eng} /> : <CryptoOverview running={eng.cryptoRunning} enabled={eng.cryptoAuto} />}
+      </>}
       {activeView === "markets" && <Markets />}
       {activeView === "ai" && <AIIntelligence />}
       {activeView === "positions" && <Positions />}
       {activeView === "trades" && <TradesView />}
-      {activeView === "strategies" && <Strategies />}
+      {activeView === "strategies" && <><Strategies /><ExperimentalPortfolios /></>}
       {activeView === "backtesting" && <Backtesting />}
       {activeView === "reports" && <Reports />}
       {activeView === "health" && <SystemHealth />}

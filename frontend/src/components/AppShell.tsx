@@ -58,7 +58,7 @@ export default function AppShell({
   ]
 
   // Derive status strings
-  const nseStatusLabel = eng.nseRunning ? "SCANNING" : eng.marketOpen && eng.nseAuto ? "AWAITING" : eng.nseAuto ? "DISABLED" : "DISABLED"
+  const nseStatusLabel = !eng.nseAuto ? "DISABLED" : eng.nseRunning ? "SCANNING" : !eng.marketOpen ? "WAITING" : eng.schedulerState === "paused" ? "PAUSED" : "AWAITING"
   const nseStatusColor = eng.nseRunning ? "text-[var(--profit)]" : eng.nseAuto ? "text-[var(--warning)]" : "text-[var(--text-3)]"
   const cryptoStatusLabel = eng.cryptoRunning ? "SCANNING" : eng.cryptoAuto ? "IDLE" : "DISABLED"
   const cryptoStatusColor = eng.cryptoRunning ? "text-[var(--profit)]" : eng.cryptoAuto ? "text-[var(--warning)]" : "text-[var(--text-3)]"

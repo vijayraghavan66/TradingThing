@@ -73,3 +73,29 @@ def test_promotion_requires_evidence_and_confirm(tmp_path):
     assert b.request_promotion("x", {"trades": 40, "profit_factor": 1.5, "net_pnl": "50"})["status"] == "candidate"
     assert b.promote("x", False)["promoted"] is False
     assert b.promote("x", True)["promoted"] is True
+
+
+def test_shadow_runner_submitted_quotes_drive_only_shadow_book(tmp_path):
+    from app.intel.runner import ShadowRunner
+    from app.intel.shadow import ShadowBook
+    from app.data.market_stream import MarketStream
+    p = str(tmp_path / 'shadow.db')
+    b = ShadowBook(p)
+    b.create('test', 'crypto', '1000')
+    b.configure('test', 'scalping', 'momentum', True)
+    runner = ShadowRunner(b, 'crypto', MarketStream('crypto'), ['BTC/USD'])
+    start = 1800000000
+    def quote(t, price, now=None):
+        runner.step(dict(symbol='BTC/USD', last_price=price, bid=price - .01, ask=price + .01,
+                         timestamp=t, ingest_wall_ms=t * 1000), now=t if now is None else now)
+    for i in range(32):
+        quote(start + i * 10, 100 + i)
+    assert runner.events == 32
+    assert b.fills('test')[0]['side'] == 'BUY'
+    quote(start + 320, 30, now=start + 1000)
+    assert len(b.fills('test')) == 1
+    b.configure('test', 'scalping', 'momentum', False)
+    quote(start + 330, 30)
+    assert b.fills('test')[0]['side'] == 'SELL'
+    assert b.fills('test')[0]['reason'] == 'stop_loss'
+    assert ShadowBook(p).configurations('crypto') == [('test', 'scalping', 'momentum', 0)]
