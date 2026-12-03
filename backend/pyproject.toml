@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paper-trading-backend"
+version = "0.1.0"
+description = "AI-powered paper trading backend"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.115.6",
+    "uvicorn[standard]==0.34.0",
+    "python-multipart==0.0.20",
+    "sqlalchemy==2.0.36",
+    "aiosqlite==0.20.0",
+    "alembic==1.14.0",
+    "numpy==2.2.1",
+    "pandas==2.2.3",
+    "yfinance==0.2.51",
+    "ta==0.11.0",
+    "ollama==0.4.6",
+    "httpx==0.28.1",
+    "websockets==14.1",
+    "aiohttp==3.11.11",
+    "python-jose[cryptography]==3.3.0",
+    "passlib[bcrypt]==1.7.4",
+    "python-dotenv==1.0.1",
+    "pydantic==2.10.4",
+    "pydantic-settings==2.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.4",
+    "pytest-asyncio==0.25.0",
+    "pytest-cov==6.0.0",
+    "httpx==0.28.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+asyncio_mode = "auto"
+
+[tool.setuptools]
+packages = ["app"]
