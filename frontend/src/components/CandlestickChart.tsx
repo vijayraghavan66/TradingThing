@@ -47,6 +47,7 @@ interface PendingTick { price: number; timestamp: string; source?: string; provi
 
 // Tick-for-tick line-series data: all incoming ticks stored in a ring buffer
 const TICK_MAX = 500
+const TICK_BUFFER_SECONDS = 300 // rolling window for the tick-by-tick line
 
 export default function CandlestickChart({
   symbol = 'RELIANCE.NS',
@@ -58,8 +59,10 @@ export default function CandlestickChart({
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null)
   const markerSeriesRef = useRef<ISeriesApi<'Line'> | null>(null)
+  const tickLineSeriesRef = useRef<ISeriesApi<'Line'> | null>(null)
   const tickQueueRef = useRef<PendingTick | null>(null)
   const rafIdRef = useRef<number | null>(null)
+  const animIdRef = useRef<number | null>(null)
   const esRef = useRef<EventSource | null>(null)
   const [loading, setLoading] = useState(true)
   const [dataSource, setDataSource] = useState('')
@@ -110,6 +113,45 @@ export default function CandlestickChart({
 
   const currency = isCrypto ? '$' : '\u20B9'
 
+  // ---- helper: normalise a provider timestamp to a UTC Unix second ----
+  const normaliseTime = useCallback((ts: string | number | undefined): number | null => {
+    if (ts === undefined || ts === null) return null
+    if (typeof ts === 'number') {
+      // If it looks like milliseconds (> 1e12) convert to seconds
+      return ts > 1e12 ? Math.floor(ts / 1000) : Math.floor(ts)
+    }
+    // ISO string
+    const d = new Date(ts)
+    if (!isNaN(d.getTime())) return Math.floor(d.getTime() / 1000)
+    // numeric string
+    const n = Number(ts)
+    if (!isNaN(n)) return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n)
+    return null
+  }, [])
+
+  // ---- helper: compute the correct timeframe-aligned bucket boundary ----
+  const bucketTime = useCallback((unixSec: number, tf: string, lastCandleTime: number): number => {
+    if (tf === '1d' || tf === '1wk') {
+      const d = new Date(unixSec * 1000)
+      return Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000)
+    }
+    // Intraday: align to the interval boundary from midnight UTC
+    const intervalSec = (() => {
+      const m = /(\d+)(\w+)/.exec(tf)
+      if (!m) return 3600
+      const n = parseInt(m[1], 10); const u = m[2]
+      switch (u) { case 'm': return n * 60; case 'h': return n * 3600; default: return 3600 }
+    })()
+    const dayStart = Math.floor(new Date(unixSec * 1000).setUTCHours(0, 0, 0, 0) / 1000)
+    const offset = (unixSec - dayStart) % intervalSec
+    const aligned = unixSec - offset
+    // If aligned < lastCandleTime and the gap exceeds intervalSec, it's a new candle
+    if (aligned <= lastCandleTime && (unixSec - lastCandleTime) >= intervalSec) {
+      return aligned + intervalSec
+    }
+    return aligned
+  }, [])
+
   // rAF-tick flusher — aggregates ticks, updates once per frame
   const flushTick = useCallback(() => {
     const tick = tickQueueRef.current
@@ -120,9 +162,9 @@ export default function CandlestickChart({
     const price = tick.price
     setLastPrice(price)
     if (tick.source) setDataSource(tick.source)
-    if (tick.timestamp) {
-      const d = new Date(Number(tick.timestamp))
-      if (!isNaN(d.getTime())) setLastUpdate(d.toISOString())
+    const normTs = normaliseTime(tick.timestamp)
+    if (normTs !== null && !isNaN(normTs)) {
+      setLastUpdate(new Date(normTs * 1000).toISOString())
     }
 
     // Latency: browser receipt to render
@@ -140,67 +182,73 @@ export default function CandlestickChart({
     }
     setTickCount(t => t + 1)
 
-    // ---- Tick-by-tick line ----
-    const tickLine = (chartRef.current as any)?._tickLineSeries
-    if (tickLine && showTickLine) {
-      try {
-        tickLine.update({ time: (now / 1000) as Time, value: price })
-      } catch (_) { /* ignore */ }
-    }
-
     // ---- Animated price indicator (custom IPriceLine) ----
-    const targetPrice = price
     const priceLine = (chartRef.current as any)?._priceLine as any
     if (priceLine) {
-      const startP = Number(priceLine.options().price) || targetPrice
-      const duration = 180 // ms
+      // Cancel previous animation
+      if (animIdRef.current !== null) { cancelAnimationFrame(animIdRef.current); animIdRef.current = null }
+      const startP = Number(priceLine.options().price) || price
+      const duration = 180
       const startTime = performance.now()
       const animatePriceLine = () => {
         const elapsed = performance.now() - startTime
         const t = Math.min(elapsed / duration, 1.0)
-        const eased = 1 - Math.pow(1 - t, 3) // ease-out cubic
-        const currentP = startP + (targetPrice - startP) * eased
-        priceLine.applyOptions({ price: currentP })
+        const eased = 1 - Math.pow(1 - t, 3)
+        priceLine.applyOptions({ price: startP + (price - startP) * eased })
         if (t < 1.0) {
-          requestAnimationFrame(animatePriceLine)
+          animIdRef.current = requestAnimationFrame(animatePriceLine)
+        } else {
+          animIdRef.current = null
         }
       }
-      requestAnimationFrame(animatePriceLine)
+      animIdRef.current = requestAnimationFrame(animatePriceLine)
     }
 
-    // ---- Candle update (snap OHLC, animate close over ~180 ms) ----
+    // ---- Tick-by-tick line (uses UTC Unix time from normalised timestamp) ----
+    const tickLineSeries = tickLineSeriesRef.current
+    if (tickLineSeries && showTickLine && normTs !== null) {
+      tickLineSeries.update({ time: normTs as Time, value: price })
+    }
+
+    // ---- Candle update (snap OHLC, animate close) ----
     const sd = candleSeriesRef.current.data() as any[]
     if (!sd || sd.length === 0) return
 
     const last = sd[sd.length - 1]
-    const nowSec = Math.floor(Date.now() / 1000)
-    const lastSec = typeof last?.time === 'number' ? last.time : 0
+    const lastSec: number = typeof last?.time === 'number' ? last.time : 0
+    const tickSec: number = normTs ?? Math.floor(Date.now() / 1000)
 
-    // Determine current candle boundary based on timeframe.
-    // Daily candles: midnight UTC.  Intraday: the last candle's time.
-    let candleTime: number
-    if (chartInterval === '1d' || chartInterval === '1wk') {
-      const d = new Date(Date.UTC(
-        new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate(),
-      ))
-      candleTime = Math.floor(d.getTime() / 1000)
-    } else {
-      candleTime = lastSec
-    }
+    // Determine current candle boundary based on timeframe
+    const candleUnix = bucketTime(tickSec, chartInterval, lastSec)
 
-    const isNewCandle =
-      ((chartInterval === '1d' || chartInterval === '1wk') && lastSec !== candleTime) ||
-      (chartInterval !== '1d' && chartInterval !== '1wk' && (nowSec - lastSec) > 3600)
+    const isNewCandle = (() => {
+      if (candleUnix > lastSec) return true
+      if (candleUnix === lastSec) return false
+      // candleUnix < lastSec: the aligned bucket is behind the last candle.
+      // Only treat as new if the gap since the last real tick exceeds the interval.
+      const gap = tickSec - lastSec
+      const intervalSec = (() => {
+        if (chartInterval === '1d') return 86400
+        if (chartInterval === '1wk') return 604800
+        const m = /(\d+)(\w+)/.exec(chartInterval)
+        if (!m) return 3600
+        const n = parseInt(m[1], 10); const u = m[2]
+        switch (u) { case 'm': return n * 60; case 'h': return n * 3600; default: return 3600 }
+      })()
+      return gap >= intervalSec
+    })()
 
     if (isNewCandle) {
-      // New candle — open at previous close, no animation (historical data is separate)
+      // New candle — open at previous close; historical fetch may replace later
       const prevClose = (last.close as number) || price
       const newCandle: any = {
-        time: candleTime as Time, open: prevClose, high: price, low: price, close: price,
+        time: candleUnix as Time, open: prevClose, high: price, low: price, close: price,
       }
-      try { candleSeriesRef.current.update(newCandle) } catch (_) { /* ignore */ }
+      candleSeriesRef.current.update(newCandle)
     } else {
-      // Update existing candle in place — animate close
+      // Update existing candle in place — animate close only
+      // Cancel previous close animation so they don't stack
+      if (animIdRef.current !== null) { cancelAnimationFrame(animIdRef.current); animIdRef.current = null }
       const startClose = (last.close as number) || price
       const dur = 180
       const sT = performance.now()
@@ -216,12 +264,14 @@ export default function CandlestickChart({
           close: interpClose,
         })
         if (e < 1.0) {
-          requestAnimationFrame(animClose)
+          animIdRef.current = requestAnimationFrame(animClose)
+        } else {
+          animIdRef.current = null
         }
       }
-      requestAnimationFrame(animClose)
+      animIdRef.current = requestAnimationFrame(animClose)
     }
-  }, [showTickLine, chartInterval])
+  }, [showTickLine, chartInterval, normaliseTime, bucketTime])
 
   const enqueueTick = useCallback((tick: PendingTick) => {
     tickQueueRef.current = tick
@@ -279,10 +329,7 @@ export default function CandlestickChart({
       lastValueVisible: false,
       visible: showTickLine,
     })
-    // Seed tick line with elapsed time from page load (approx 1 min of history)
-    const pageT0 = Date.now() / 1000 - 60 // 60 s ago
-    tickLine.setData([{ time: pageT0 as Time, value: 0 }])
-    ;(chart as any)._tickLineSeries = tickLine
+    tickLineSeriesRef.current = tickLine
 
     // ---- Animated price line (horizontal dashed line at latest bid/last) ----
     const priceLine = candleSeries.createPriceLine({
@@ -347,6 +394,11 @@ export default function CandlestickChart({
 
     return () => { ro.disconnect(); chart.remove(); chartRef.current = null }
   }, [symbol, chartPeriod, chartInterval, chartKey])  // colors NOT in deps — handled below
+
+  // Tick-line visibility — apply immediately without rebuild
+  useEffect(() => {
+    tickLineSeriesRef.current?.applyOptions({ visible: showTickLine })
+  }, [showTickLine])
 
   // Theme without rebuild — update live options only
   useEffect(() => {

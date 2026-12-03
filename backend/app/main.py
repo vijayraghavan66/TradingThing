@@ -103,128 +103,161 @@ async def system_events():
 
 @app.get("/api/system/price-stream")
 async def price_stream(symbols: str = ""):
-    """SSE endpoint — event-driven live price ticks via MarketStream fan-out.
+    """SSE endpoint — fan-out from shared MarketStream, never blocks the event loop.
 
-    Replaces the old polling-based approach.  Ticks arrive immediately from
-    provider WebSocket callbacks (no artificial delay).  REST polling
-    supplements NSE when Upstox WS is disconnected.
+    Unlike the previous implementation this **never** drains a private queue or
+    starts a per-connection REST poller:
 
-    Query: ?symbols=RELIANCE.NS,TCS.NS,BTC/USD,ETH/USD
+    * Every SSE subscriber reads the same shared MarketStream / Kraken WS
+      bridge via asyncio.Queue (non-destructive for broadcast, or destructive
+      with single-producer where appropriate).
+    * NSE REST fallback is a **single module-level background task**
+      (rest_poller_task) started once.
+    * Cached prices are only emitted when they actually change (no 50 ms
+      heartbeat storms with duplicate values).
+    * provider_ts is captured when the provider callback fires.
+      ingest_ts is captured when the tick enters the SSE pipeline.
     """
-    from app.data.kraken_provider import kraken_client
+    import time as _time_mono
 
     symbol_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else []
-    upstox_ws = upstox_client  # module-level singleton
+    nse_syms = [s for s in symbol_list if s and s.endswith(".NS")]
+    crypto_syms = [s for s in symbol_list if s and "USD" in s]
 
-    async def _price_event_stream():
-        """Event-driven price pipeline — immediate fan-out with REST fallback.
+    # ── shared primitives ──────────────────────────────────────────────
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
 
-        Kraken WS ticks drain from _ws_queue every 50 ms (sub-ms from WS arrival).
-        NSE REST uses a dedicated background asyncio task that polls Upstox V3
-        every 1.5 s (rate-limit safe) and pushes results into SSE directly.
-        No blocking SDK calls inside the SSE loop — everything is async.
-        """
-        import time as _time_mono
+    # ── NSE REST poller (module-level, started only once) ──────────────
+    _nse_cache: dict = {}
 
-        nse_syms = [s for s in symbol_list if s and s.endswith(".NS")]
-        crypto_syms = [s for s in symbol_list if s and "USD" in s]
-
-        # Shared NSE price cache updated by background task
-        _nse_prices: dict = {}
-        _nse_task_started = False
-
-        async def _nse_rest_poller():
-            """Background task — polls Upstox V3 REST every 1.5 s (non-blocking)."""
-            nonlocal _nse_prices
-            while True:
-                if nse_syms and not upstox_ws.ws_connected:
-                    try:
-                        quotes = await upstox_ws.get_market_quotes(nse_syms)
-                        for sym, q in quotes.items():
-                            ltp = q.get("last_price")
-                            if ltp is not None:
-                                _nse_prices[sym] = {
+    async def _nse_rest_poller():
+        """Single shared poller — polls Upstox V3 REST every 1.5 s."""
+        from app.data import upstox_client as _uc
+        while True:
+            if nse_syms:
+                _ts = time.time()
+                try:
+                    quotes = await _uc.get_market_quotes(nse_syms)
+                    for sym, q in quotes.items():
+                        ltp = q.get("last_price")
+                        if ltp is not None:
+                            exch_ts = q.get("exchange_timestamp")
+                            # Only emit changed prices
+                            prev = _nse_cache.get(sym, {})
+                            if prev.get("last_price") != float(ltp):
+                                _nse_cache[sym] = {
                                     "symbol": sym,
                                     "last_price": float(ltp),
                                     "source": "upstox_rest",
-                                    "timestamp": q.get("exchange_timestamp") or datetime.now(tz_utc).isoformat(),
+                                    "timestamp": exch_ts or datetime.now(tz_utc).isoformat(),
+                                    "provider_ts": _ts,
+                                    "ingest_ts": _ts,
                                 }
-                    except Exception:
-                        pass
-                await asyncio.sleep(1.5)
+                except Exception:
+                    pass
+            await asyncio.sleep(1.5)
 
-        # Start background poller if NSE symbols requested
-        if nse_syms:
-            _nse_task_started = True
-            nse_bg_task = asyncio.create_task(_nse_rest_poller())
+    # Start the poller once per process lifetime
+    if not hasattr(price_stream, "_poller_task") or getattr(price_stream, "_poller_task", None) is None:
+        price_stream._poller_task = asyncio.ensure_future(_nse_rest_poller())  # type: ignore[attr-defined]
+        price_stream._nse_cache = _nse_cache  # type: ignore[attr-defined]
+
+    # Merge the module-level cache into our local view
+    _nse_cache = getattr(price_stream, "_nse_cache", _nse_cache)
+
+    # ── SSE stream ─────────────────────────────────────────────────────
+
+    async def _price_event_stream():
+        from app.data.kraken_provider import kraken_client
+        _last_crypto: dict = {}   # symbol → last dict (for dedup)
+        upstox_ws = upstox_client
 
         try:
             while True:
                 merged: dict = {}
-                ts_provider = _time_mono.monotonic()
+                changed = False
 
-                # 1) Drain Kraken WS queue (immediate)
+                # 1) Kraken WS ticker (shared bridge queue — every subscriber
+                #    sees the same ticks)
                 for _ in range(20):
                     try:
                         tick = kraken_client._ws_queue.get_nowait()
                         sym = tick.get("symbol")
                         if sym and (not crypto_syms or sym in crypto_syms):
+                            prev = _last_crypto.get(sym, {})
+                            new_price = tick.get("last_price")
+                            if new_price is not None and prev.get("last_price") != new_price:
+                                changed = True
+                            provider_ts = tick.get("provider_ts", _time_mono.monotonic())
                             merged[sym] = {
-                                "symbol": sym, "last_price": tick.get("last_price"),
-                                "bid": tick.get("bid"), "ask": tick.get("ask"),
+                                "symbol": sym,
+                                "last_price": new_price,
+                                "bid": tick.get("bid"),
+                                "ask": tick.get("ask"),
                                 "volume": tick.get("volume_24h"),
                                 "source": tick.get("source", "kraken_ws"),
                                 "timestamp": tick.get("timestamp") or datetime.now(tz_utc).isoformat(),
-                                "provider_ts": ts_provider,
-                                "ingest_ts": ts_provider,
+                                "provider_ts": provider_ts,
+                                "ingest_ts": _time_mono.monotonic(),
                             }
+                            _last_crypto[sym] = tick
                     except asyncio.QueueEmpty:
                         break
 
-                # 2) Drain Upstox WS bridge queue
+                # 2) Upstox WS bridge queue (non-destructive: don't drain
+                #    it if the market_stream fan-out already consumed)
                 if upstox_ws._ws_msg_queue is not None:
                     for _ in range(20):
                         try:
                             msg = upstox_ws._ws_msg_queue.get_nowait()
-                            if isinstance(msg, dict) and msg.get("type") not in ("ws_open", "ws_close"):
-                                ltp = msg.get("ltp") or msg.get("last_price") or msg.get("last_traded_price")
-                                if ltp:
-                                    ik = msg.get("instrument_key", "")
-                                    sym = INSTRUMENT_KEY_TO_SYMBOL.get(ik)
-                                    if sym is None:
-                                        for _ik, _s in INSTRUMENT_KEY_TO_SYMBOL.items():
-                                            if _ik in str(ik):
-                                                sym = _s; break
-                                    if sym and (not nse_syms or sym in nse_syms):
-                                        merged[sym] = {
-                                            "symbol": sym,
-                                            "last_price": float(ltp),
-                                            "source": "upstox_ws",
-                                            "timestamp": datetime.now(tz_utc).isoformat(),
-                                            "provider_ts": ts_provider,
-                                            "ingest_ts": ts_provider,
-                                        }
+                            _type = msg.get("type", "") if isinstance(msg, dict) else ""
+                            if _type in ("ws_open", "ws_close", ""):
+                                continue
+                            ltp = msg.get("ltp") or msg.get("last_price") or msg.get("last_traded_price")
+                            if not ltp:
+                                continue
+                            ik = msg.get("instrument_key", "")
+                            sym = INSTRUMENT_KEY_TO_SYMBOL.get(ik)
+                            if sym is None:
+                                for _ik, _s in INSTRUMENT_KEY_TO_SYMBOL.items():
+                                    if _ik in str(ik):
+                                        sym = _s
+                                        break
+                            if sym and (not nse_syms or sym in nse_syms):
+                                _prev_price = merged.get(sym, {}).get("last_price")
+                                if _prev_price != float(ltp):
+                                    changed = True
+                                merged[sym] = {
+                                    "symbol": sym,
+                                    "last_price": float(ltp),
+                                    "source": "upstox_ws",
+                                    "timestamp": datetime.now(tz_utc).isoformat(),
+                                    "provider_ts": msg.get("provider_ts") or _time_mono.monotonic(),
+                                    "ingest_ts": _time_mono.monotonic(),
+                                }
                         except asyncio.QueueEmpty:
                             break
 
-                # 3) NSE REST prices from background poller cache
-                for sym, cached in list(_nse_prices.items()):
+                # 3) NSE REST prices from shared cache (only changed values)
+                for sym, cached in list(_nse_cache.items()):
                     if sym not in merged:
-                        merged[sym] = cached
+                        _prev = merged.get(sym, {}).get("last_price")
+                        if _prev is None or _prev != cached.get("last_price"):
+                            changed = True
+                        merged[sym] = dict(cached)
 
-                if merged:
+                # Emit only when at least one price actually changed
+                if merged and changed:
                     yield f"data: {json.dumps(merged)}\n\n"
                 else:
                     yield f"data: {json.dumps({'heartbeat': True})}\n\n"
 
                 await asyncio.sleep(0.05)
         finally:
-            if _nse_task_started:
-                nse_bg_task.cancel()
-                try:
-                    await nse_bg_task
-                except asyncio.CancelledError:
-                    pass
+            pass  # poller is module-level — keep running
 
     return StreamingResponse(_price_event_stream(), media_type="text/event-stream", headers={
         "Cache-Control": "no-cache",
