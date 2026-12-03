@@ -32,21 +32,24 @@ class OrderExecutor:
     """Simulates order execution with realistic fills and costs."""
 
     def __init__(self):
-        self.slippage_percent = 0.05  # Default 0.05 % slippage
+        self.slippage_percent = settings.NSE_SLIPPAGE_PERCENT
         self.min_tick_size = 0.05
 
     # ------------------------------------------------------------------
     # Transaction costs
     # ------------------------------------------------------------------
-    def calculate_transaction_costs(self, fill_value: float, side: OrderSide) -> float:
-        """Equity delivery simulation; excludes demat/DP and IPFT charges."""
-        brokerage = settings.NSE_DELIVERY_BROKERAGE
-        stt = fill_value * settings.SECV_TAX
-        stamp_duty = fill_value * settings.STAMP_DUTY if side == OrderSide.BUY else 0.0
-        exchange_charges = fill_value * settings.EXCHANGE_CHGS
-        gst = (brokerage + exchange_charges) * settings.GST_PERCENT
-        sebi_fee = fill_value * settings.SLTP_CHGS
-        return _round_paise(brokerage + stt + stamp_duty + gst + exchange_charges + sebi_fee)
+    def calculate_transaction_costs(self, fill_value: float, side: OrderSide, *, charge_dp: bool = True) -> float:
+        """Paper delivery estimate, not a broker contract note."""
+        from decimal import Decimal, ROUND_HALF_UP
+        d = lambda value: Decimal(str(value))
+        value = d(fill_value)
+        taxable = (d(settings.NSE_DELIVERY_BROKERAGE) + value *
+                   (d(settings.EXCHANGE_CHGS) + d(settings.SLTP_CHGS) + d(settings.NSE_IPFT_RATE)))
+        if side == OrderSide.SELL and charge_dp:
+            taxable += d(settings.NSE_DP_SELL_FEE)
+        duties = value * (d(settings.SECV_TAX) + (d(settings.STAMP_DUTY) if side == OrderSide.BUY else 0))
+        return float((taxable * (1 + d(settings.GST_PERCENT)) + duties).quantize(
+            Decimal('0.01'), rounding=ROUND_HALF_UP))
 
     # ------------------------------------------------------------------
     # Slippage
@@ -107,6 +110,7 @@ class OrderExecutor:
         current_price: float,
         portfolio: Portfolio,
         existing_position: Optional[Position] = None,
+        charge_dp: bool = True,
     ) -> Tuple[bool, Optional[Trade], str]:
         """Execute a single order.  Returns (success, trade_or_None, message)."""
         if order.is_complete():
@@ -121,7 +125,7 @@ class OrderExecutor:
         fill_value = _round_paise(order.quantity * fill_price)
         if fill_value <= 0:
             return False, None, 'Fill value must be positive'
-        txn_cost = self.calculate_transaction_costs(fill_value, order.side)
+        txn_cost = self.calculate_transaction_costs(fill_value, order.side, charge_dp=charge_dp)
         if order.side == OrderSide.BUY:
             cap = _round_paise(portfolio.current_capital * settings.MAX_POSITION_SIZE_PERCENT / 100)
             if fill_value > cap or cap <= 0:

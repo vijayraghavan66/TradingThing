@@ -4,14 +4,16 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from sqlalchemy import select, text
 
+from app.config import settings
+from app.engine.entry_protection import observe
+from app.engine.quote_safety import fresh
+from app.data.market_stream import crypto_stream
 from app.data.kraken_provider import KRAKEN_SYMBOLS, kraken_client
 from app.models.crypto_fill import CryptoFill
 from app.models.crypto_portfolio import CryptoPortfolio
 from app.models.crypto_position import CryptoPosition
 
 MAX_POSITIONS = 5
-# Conservative Kraken Pro spot base-tier simulation; not account-specific.
-TAKER_FEE = Decimal('0.004')
 CENT = Decimal('0.01')
 STALE_THRESHOLD_S = 60
 
@@ -45,7 +47,11 @@ class CryptoExecutor:
                 raise ValueError
         except (InvalidOperation, ValueError) as exc:
             raise CryptoTransactionError('Quantity must be positive with at most eight decimal places') from exc
-        quote = await kraken_client.get_quote(symbol)
+        if exit_guard is not None:
+            tick = crypto_stream.latest.get(symbol)
+            quote = tick.to_dict() if tick and fresh(tick.exchange_ts, STALE_THRESHOLD_S) else None
+        else:
+            quote = await kraken_client.get_quote(symbol)
         try:
             await db.execute(text('BEGIN IMMEDIATE'))
             pf = (await db.scalars(select(CryptoPortfolio).where(CryptoPortfolio.is_active.is_(True)))).one_or_none()
@@ -63,18 +69,22 @@ class CryptoExecutor:
                     return dict(payload, success=True, message='Already executed')
             try:
                 bid, ask = dec(quote['bid']), dec(quote['ask'])
+                if exit_guard is not None and kraken_client.is_symbol_stale(symbol):
+                    raise ValueError
                 stamp = datetime.fromisoformat(quote['timestamp'])
                 if not (bid.is_finite() and ask.is_finite() and 0 < bid <= ask and
                         -2 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= STALE_THRESHOLD_S):
                     raise ValueError
             except (TypeError, KeyError, InvalidOperation, ValueError) as exc:
                 raise CryptoTransactionError(f'Missing, invalid or stale quote for {symbol}') from exc
-            if is_autonomous:
+            if is_autonomous and exit_guard is None:
                 from app.engine.scheduler import scheduler
                 if not scheduler.crypto_autonomous_enabled:
                     raise CryptoTransactionError('Autonomous crypto execution is disabled')
+            fee_rate = dec(settings.KRAKEN_TAKER_RATE)
+            slip = dec(settings.KRAKEN_SLIPPAGE_PERCENT) / 100
             if is_autonomous and side == 'buy':
-                hurdle = ask * (1 + TAKER_FEE) / (bid * (1 - TAKER_FEE)) - 1
+                hurdle = ask * (1 + slip) * (1 + fee_rate) / (bid * (1 - slip) * (1 - fee_rate)) - 1
                 try:
                     edge = dec(expected_return)
                 except (InvalidOperation, ValueError):
@@ -83,16 +93,20 @@ class CryptoExecutor:
                     raise CryptoTransactionError('Autonomous entry lacks expected edge above spread and round-trip fees')
             positions = list(await db.scalars(select(CryptoPosition).filter_by(portfolio_id=pf.id)))
             position = next((p for p in positions if p.symbol == symbol), None)
-            price = ask if side == 'buy' else bid
-            if exit_guard is not None and (side != 'sell' or not position or not exit_guard(position, price)):
+            price = ask * (1 + slip) if side == 'buy' else bid * (1 - slip)
+            if exit_guard is not None and (side != 'sell' or not position or not exit_guard(position, bid)):
                 raise CryptoTransactionError('Risk exit no longer applicable', 409)
             notional = money(qty * price)
             if notional <= 0:
                 raise CryptoTransactionError('Order notional below one cent')
-            fee = money(notional * TAKER_FEE)
+            fee = money(notional * fee_rate)
             cash = dec(pf.cash_balance)
             pnl = None
             if side == 'buy':
+                reason = await observe(db, 'crypto', pf, positions)
+                if reason:
+                    await db.commit()  # Persist the latch without recording a rejected fill.
+                    raise CryptoTransactionError(reason, 409)
                 if position:
                     raise CryptoTransactionError(f'Already holding {symbol}', 409)
                 if len(positions) >= MAX_POSITIONS or notional + fee > cash:

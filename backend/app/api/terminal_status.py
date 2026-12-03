@@ -108,7 +108,7 @@ async def terminal_status():
         events = runner.events if runner else 0
         components[f'{market.upper()} experimental'] = dict(state=('Waiting for market' if market=='nse' and not opened else 'Running' if events else 'Waiting for data') if running else 'Stopped', detail='Isolated shadow portfolios; running does not imply candidate warm-up has completed.',metrics={'Accepted events':events})
     monitors = {t.get_name() for t in asyncio.all_tasks()}
-    components['Risk worker'] = dict(state='Running' if {'nse-operational-risk','crypto-operational-risk'} <= monitors else 'Degraded',detail='Monitors configured stops and targets; zero means not configured.',metrics={f'{m} {k} (%)':getattr(settings,f'{m}_{k}_PERCENT') for m in ('NSE','CRYPTO') for k in ('STOP_LOSS','TAKE_PROFIT')})
+    components['Risk worker'] = dict(state='Running' if {'nse-operational-risk','crypto-operational-risk','operational-entry-protection'} <= monitors else 'Degraded',detail='Monitors configured stops and targets and persistent daily-loss and drawdown limits. Zero stop/target means not configured.',metrics={f'{m} {k} (%)':getattr(settings,f'{m}_{k}_PERCENT') for m in ('NSE','CRYPTO') for k in ('STOP_LOSS','TAKE_PROFIT')})
     components['Scheduler'] = dict(state=s['scheduler_state'],detail=s.get('state_reason') or 'Local session scheduler.',last=s['last_health_check'],metrics={'Uptime (s)':s['uptime_seconds'],'Keep awake':s['keep_awake'],'Consecutive failures':s['consecutive_failures']})
     components['ML models'] = dict(state='Research only',detail='LightGBM, CatBoost and Kronos are not deployed for operational execution. Ollama availability only reflects its HTTP endpoint.')
     components['SSE stream'] = dict(state='Available',detail='Subscription counters are backend market fan-out counts, including internal consumers.',metrics={'NSE subscriptions':nse_stream.metrics.subscribers,'Crypto subscriptions':crypto_stream.metrics.subscribers})
@@ -116,6 +116,18 @@ async def terminal_status():
         async with asyncio.timeout(1):
             async with AsyncSessionLocal() as db:
                 await db.execute(text('SELECT 1'))
+                from sqlalchemy import select
+                from app.engine.entry_protection import OperationalRisk
+                from app.models.portfolio import Portfolio
+                from app.models.crypto_portfolio import CryptoPortfolio
+                for market, portfolio in (('nse', Portfolio), ('crypto', CryptoPortfolio)):
+                    pid = await db.scalar(select(portfolio.id).where(portfolio.is_active.is_(True)))
+                    state = await db.get(OperationalRisk, (market, pid)) if pid is not None else None
+                    components['Risk worker']['metrics'][f'{market.upper()} entry protection'] = (
+                        'Drawdown locked' if state and state.drawdown_locked else
+                        'Daily loss locked pending next fresh session/day' if state and state.day_locked else
+                        f'Sampled for {state.day}' if state else 'Waiting for first valid valuation')
+
         components['Database'] = dict(state='Reachable',detail='Operational SQLite read probe succeeded. This is not a full integrity scan.')
     except Exception:
         components['Database'] = dict(state='Unavailable',detail='Operational SQLite read probe failed or timed out.')

@@ -4,7 +4,7 @@ All execution is delegated to TransactionExecutor — a single serialised
 pipeline shared by manual REST orders and autonomous trading.
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -32,7 +32,8 @@ class CreateOrderRequest(BaseModel):
 @router.post("")
 async def create_order(
     data: CreateOrderRequest,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    request_id: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
     """Create a new order and simulate execution."""
     try:
@@ -43,6 +44,7 @@ async def create_order(
             quantity=data.quantity,
             order_type=data.order_type.lower(),
             limit_price=data.limit_price,
+            request_id=request_id,
         )
     except TransactionExecutionError as e:
         raise HTTPException(status_code=e.status_code, detail=e.message)

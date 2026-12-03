@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from .base import StrategyBase, SignalType
+from app.config import settings
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -81,7 +82,7 @@ class AIStrategy(StrategyBase):
 
         try:
             import ollama
-            self.ai_client = ollama.Client(host="http://127.0.0.1:11434")
+            self.ai_client = ollama.Client(host="http://127.0.0.1:11434", trust_env=False, timeout=20.0)
             list_resp = await loop.run_in_executor(None, self.ai_client.list)
             # v0.6.x: ListResponse.models is list[Model]; each Model has .model attr
             available_names = [m.model for m in list_resp.models]
@@ -95,38 +96,15 @@ class AIStrategy(StrategyBase):
             self.ai_client = None
             return False
 
-        # Warm primary model (keep_alive=-1 → persistent, stays in VRAM)
-        try:
-            await loop.run_in_executor(
-                None,
-                lambda: self.ai_client.generate(
-                    model=self._primary_model,
-                    prompt="Ping",
-                    options={"temperature": 0.0, "num_predict": 5, "num_ctx": 128},
-                    keep_alive=-1,
-                ),
-            )
+        # Discover only. Ollama loads lazily and evicts this request's model on
+        # idle expiry; never stop the shared server or target other models.
+        if self._primary_model in available_names:
             self._model_in_use = self._primary_model
-            logger.info("✅ AI primary model loaded: %s (persistent)", self._primary_model)
-        except Exception:
-            logger.warning("Primary model %s unavailable, trying deep model", self._primary_model)
-            try:
-                await loop.run_in_executor(
-                    None,
-                    lambda: self.ai_client.generate(
-                        model=self._deep_model,
-                        prompt="Ping",
-                        options={"temperature": 0.0, "num_predict": 5, "num_ctx": 128},
-                        keep_alive=-1,
-                    ),
-                )
-                self._model_in_use = self._deep_model
-                logger.info("✅ AI deep model loaded: %s (persistent)", self._deep_model)
-            except Exception as exc:
-                logger.warning("No model could be loaded: %s", exc)
-                self.ai_client = None
-                return False
-
+        elif self._deep_model in available_names:
+            self._model_in_use = self._deep_model
+        else:
+            self.ai_client = None
+            return False
         self.ai_available = True
         return True
 
@@ -213,7 +191,7 @@ class AIStrategy(StrategyBase):
                         "num_predict": _PRIMARY_MAX_TOKENS if use_primary else _DEEP_MAX_TOKENS,
                         "num_ctx": CTX_TOKENS,
                     },
-                    keep_alive=-1 if use_primary else 0,
+                    keep_alive=settings.AI_IDLE_SECONDS if use_primary else 0,
                 ),
             )
         except Exception as exc:

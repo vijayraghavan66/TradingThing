@@ -33,10 +33,9 @@ def exit_reason(entry, price, stop, take):
 
 async def evaluate(scheduler, market, event):
     nse = market == 'nse'
-    enabled = lambda: (scheduler.autonomous_enabled if nse else scheduler.crypto_autonomous_enabled)
     stop = settings.NSE_STOP_LOSS_PERCENT if nse else settings.CRYPTO_STOP_LOSS_PERCENT
     take = settings.NSE_TAKE_PROFIT_PERCENT if nse else settings.CRYPTO_TAKE_PROFIT_PERCENT
-    if not enabled() or (nse and (not is_market_open() or get_data_mode() != 'live')):
+    if nse and (not is_market_open() or get_data_mode() != 'live'):
         return
     if not (stop or take) or not event.get('exchange_timestamp_provided') or not fresh(event.get('timestamp'), 60):
         return
@@ -58,7 +57,7 @@ async def evaluate(scheduler, market, event):
     def guard(current, fill_quote):
         other = (current.portfolio_id, current.id, current.quantity, current.average_price,
                  current.opened_at if nse else current.created_at)
-        return enabled() and other == identity and exit_reason(current.average_price, fill_quote, stop, take) == reason
+        return other == identity and exit_reason(current.average_price, fill_quote, stop, take) == reason
 
     async with AsyncSessionLocal() as db:
         if nse:
@@ -84,5 +83,6 @@ async def monitor(scheduler, market):
 
 
 def start_risk(scheduler):
+    from app.engine.entry_protection import monitor_entries
     return [asyncio.create_task(monitor(scheduler, market), name=f'{market}-operational-risk')
-            for market in ('nse', 'crypto')]
+            for market in ('nse', 'crypto')] + [asyncio.create_task(monitor_entries(), name='operational-entry-protection')]

@@ -55,7 +55,7 @@ async def test_actual_notional_cash_fees_and_replay_gate(client, monkeypatch):
     tx = importlib.import_module('app.engine.transaction_executor')
     executor = tx.transaction_executor
     assert executor._order_executor.calculate_transaction_costs(10000, OrderSide.BUY) == 35.46
-    assert executor._order_executor.calculate_transaction_costs(10000, OrderSide.SELL) == 33.96
+    assert executor._order_executor.calculate_transaction_costs(10000, OrderSide.SELL, charge_dp=False) == 33.96
     async with AsyncSessionLocal() as db:
         db.add(Portfolio(initial_capital=100_000, current_capital=100_000, cash_balance=110))
         await db.commit()

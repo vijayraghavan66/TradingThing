@@ -11,7 +11,8 @@ Guarantees:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import json
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from sqlalchemy import select, text
@@ -19,10 +20,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.logging import get_logger
-from app.core.market_calendar import market_status
+from app.core.market_calendar import IST, market_status
 from app.data import get_current_price_auto, get_data_mode, upstox_client
 from app.engine.quote_safety import fresh
+from app.engine.entry_protection import observe, persisted_rejection
 from app.engine.execution import OrderExecutor, _round_paise
+from app.models.nse_request import NSEOrderRequest
 from app.models.order import Order, OrderSide, OrderStatus, OrderType
 from app.models.portfolio import Portfolio
 from app.models.position import Position, PositionSide
@@ -76,6 +79,7 @@ class TransactionExecutor:
         reasoning: Optional[str] = None,
         is_autonomous: bool = False,
         exit_guard=None,
+        request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute an order atomically.
 
@@ -94,6 +98,20 @@ class TransactionExecutor:
             raise TransactionExecutionError('Unsupported order side or type')
         if order_type == 'limit' and (limit_price is None or not isfinite(limit_price) or limit_price <= 0):
             raise TransactionExecutionError('Limit price must be positive and finite')
+        if request_id is not None and not (1 <= len(request_id) <= 128 and request_id.isascii()
+                                           and all(c.isalnum() or c in '-_.:' for c in request_id)):
+            raise TransactionExecutionError('Invalid idempotency key')
+        fingerprint = json.dumps([symbol, side, quantity, order_type,
+                                  float(limit_price) if order_type == 'limit' else None, is_autonomous])
+        if request_id is not None:
+            # Fast replay does not depend on the calendar, price or provider being available.
+            try:
+                pid = await db.scalar(select(Portfolio.id).where(Portfolio.is_active.is_(True)))
+                previous = await self._replay(db, pid, request_id, fingerprint)
+            finally:
+                await db.rollback()
+            if previous is not None:
+                return previous
         if mode == 'replay':
             raise TransactionExecutionError('Replay cannot execute orders in the operational portfolio')
         if is_autonomous and mode != 'live':
@@ -113,15 +131,19 @@ class TransactionExecutor:
         try:
             await db.execute(text('BEGIN IMMEDIATE'))
             portfolio_id = await self._resolve_portfolio_id(db)
+            previous = await self._replay(db, portfolio_id, request_id, fingerprint)
+            if previous is not None:
+                await db.rollback()
+                return previous
             if get_data_mode() != mode or (mode == 'live' and (
                 not market_status().get('is_open') or not upstox_client.auth_valid or
                 not fresh(quote.get('exchange_timestamp'), settings.STALE_DATA_SECONDS) or
-                (is_autonomous and not self._autonomy_enabled())
+                (is_autonomous and exit_guard is None and not self._autonomy_enabled())
             )):
                 raise TransactionExecutionError('Market unavailable or symbol quote is stale')
             return await self._execute_locked(
                 db, portfolio_id, symbol, side, quantity, order_type, limit_price,
-                strategy_name, reasoning, is_autonomous, current_price, exit_guard,
+                strategy_name, reasoning, is_autonomous, current_price, exit_guard, request_id, fingerprint, mode, quote,
             )
         except BaseException:
             await db.rollback()
@@ -144,6 +166,7 @@ class TransactionExecutor:
         is_autonomous: bool,
         current_price: float,
         exit_guard,
+        request_id, fingerprint, mode, quote,
     ) -> Dict[str, Any]:
 
         # ---- 1. Read portfolio + positions (within lock) ----
@@ -164,6 +187,16 @@ class TransactionExecutor:
 
         # ---- 3. Side-specific invariants ----
         if side == "buy":
+            if mode == 'live':
+                reason = await observe(db, 'nse', portfolio, all_positions, quote_symbol=symbol,
+                                       quote_price=current_price, quote_stamp=quote.get('exchange_timestamp'))
+                if reason:
+                    await db.commit()  # Only the observation, never a rejected order.
+                    raise TransactionExecutionError(reason, 409)
+            else:
+                reason = await persisted_rejection(db, 'nse', portfolio_id)
+                if reason:
+                    raise TransactionExecutionError(reason, 409)
             if existing is not None and existing.quantity > 0:
                 raise TransactionExecutionError(
                     f"Already holding {existing.quantity:.0f} shares of {symbol} — close first",
@@ -205,8 +238,18 @@ class TransactionExecutor:
         await db.flush()
 
         # ---- 7. Simulate fill ----
+        charge_dp = True
+        if side == 'sell' and mode == 'live':
+            local_day = datetime.now(IST).date()
+            day_start = IST.localize(datetime.combine(local_day, time.min)).astimezone(timezone.utc).replace(tzinfo=None)
+            earlier_sale = await db.scalar(select(Trade.id).where(
+                Trade.portfolio_id == portfolio_id, Trade.symbol == symbol, Trade.side == 'sell',
+                Trade.filled_at >= day_start, Trade.filled_at < day_start + timedelta(days=1),
+            ).limit(1))
+            charge_dp = earlier_sale is None
         success, trade, message = await self._order_executor.execute_order(
             order, current_price, portfolio, existing_position=existing,
+            charge_dp=mode == 'live' and charge_dp,
         )
 
         if not success or trade is None:
@@ -313,6 +356,10 @@ class TransactionExecutor:
         await db.flush()
         summary = self._order_summary(order)
         trade_id = trade.id
+        payload = {"success": True, "message": "Order executed", "order": summary, "trade_id": trade_id}
+        if request_id is not None:
+            db.add(NSEOrderRequest(portfolio_id=portfolio_id, request_id=request_id,
+                                   fingerprint=fingerprint, response=payload))
         await db.commit()
 
         logger.info(
@@ -323,16 +370,19 @@ class TransactionExecutor:
             f"P&L=₹{trade.pnl:.2f}" if trade.pnl is not None else "",
         )
 
-        return {
-            "success": True,
-            "message": "Order executed",
-            "order": summary,
-            "trade_id": trade_id,
-        }
+        return payload
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
+    @staticmethod
+    async def _replay(db, portfolio_id, request_id, fingerprint):
+        if portfolio_id is None or request_id is None:
+            return None
+        row = await db.get(NSEOrderRequest, (portfolio_id, request_id))
+        if row is None:
+            return None
+        if row.fingerprint != fingerprint:
+            raise TransactionExecutionError('Idempotency key already used for a different order', 409)
+        return row.response
+
     @staticmethod
     def _autonomy_enabled() -> bool:
         from app.engine.scheduler import scheduler

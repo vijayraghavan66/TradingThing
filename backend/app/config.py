@@ -2,6 +2,7 @@
 
 from pydantic_settings import BaseSettings
 from typing import Optional
+from pydantic import Field
 
 
 class Settings(BaseSettings):
@@ -27,7 +28,7 @@ class Settings(BaseSettings):
     AI_CTX_TOKENS: int = 2048
     AI_MAX_OUT_TOKENS: int = 200       # thinking + JSON within 200 tokens → ~3 s
     AI_TEMPERATURE: float = 0.15
-    AI_KEEP_ALIVE: str = "-1"           # persistent model loading
+    AI_IDLE_SECONDS: int = Field(default=120, ge=0, le=3600)
 
     # Transaction Costs (decimals, not percent)
     NSE_DELIVERY_BROKERAGE: float = 20.0  # INR per executed delivery order
@@ -37,9 +38,18 @@ class Settings(BaseSettings):
     EXCHANGE_CHGS: float = 0.0000297
     SLTP_CHGS: float = 0.000001
 
+    # Optional charges: confirm your delivery DP and IPFT rates before setting.
+    NSE_DP_SELL_FEE: float = Field(default=20.0, ge=0, allow_inf_nan=False)
+    NSE_IPFT_RATE: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    NSE_SLIPPAGE_PERCENT: float = Field(default=0.05, ge=0, lt=100)
+    KRAKEN_TAKER_RATE: float = Field(default=0.004, ge=0, lt=1)  # assumed, not account-verified
+    KRAKEN_SLIPPAGE_PERCENT: float = Field(default=0.0, ge=0, lt=100)
+    NSE_CALENDAR_FILE: Optional[str] = None
+
     # Risk Limits
     MAX_POSITION_SIZE_PERCENT: float = 10.0
-    MAX_DAILY_LOSS_PERCENT: float = 5.0
+    MAX_DAILY_LOSS_PERCENT: float = Field(default=5.0, gt=0, le=100)
+    MAX_DRAWDOWN_PERCENT: float = Field(default=10.0, gt=0, le=100)
     MAX_OPEN_ORDERS: int = 10
     # An existing position has no inferred stop or target. Zero means unconfigured.
     NSE_STOP_LOSS_PERCENT: float = 0.0

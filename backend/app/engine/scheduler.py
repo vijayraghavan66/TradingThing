@@ -294,16 +294,21 @@ class TradingScheduler:
             self.state_reason = f"Data mode is '{mode}' — must be 'live'"
             return
 
-        if status in ("weekend",):
-            if self.state not in ("idle",):
-                self.state = "idle"
-                if self.trader.running:
-                    self.trader.stop()
+        if status in ("weekend", "holiday", "calendar_unavailable"):
+            self.state = "paused" if status == "calendar_unavailable" else "idle"
+            self.state_reason = ms["message"]
+            if self.trader.running:
+                self.trader.stop()
+            return
+
+        if not ms["is_open"] and status not in ("closed", "pre_open"):
+            self._pause("NSE calendar state is not executable", stop_trader=True)
             return
 
         if status == "closed":
             if self.state != "post_market":
                 self.state = "post_market"
+                self.state_reason = ms["message"]
                 if self.trader.running:
                     self.trader.stop()
                 # Disconnect WebSocket — market is closed
