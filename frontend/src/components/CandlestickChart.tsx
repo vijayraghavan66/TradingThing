@@ -6,6 +6,7 @@ import { createChart, ColorType, IChartApi, ISeriesApi, Time, LineStyle } from '
 import { getHistoricalData } from '@/lib/api'
 import { useTheme } from 'next-themes'
 import { clsx } from 'clsx'
+import TickChart, { type MarketPoint, MAX_POINTS } from './TickChart'
 
 interface CandlestickChartProps {
   symbol?: string
@@ -60,7 +61,8 @@ export default function CandlestickChart({
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null)
   const markerSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
-  const tickLineSeriesRef = useRef<ISeriesApi<'Line'> | null>(null)
+  const tickPoints = useRef<MarketPoint[]>([])
+  useEffect(() => { tickPoints.current = [] }, [symbol])
   const lastTickTimeRef = useRef(0)
   const tickQueueRef = useRef<PendingTick | null>(null)
   const rafIdRef = useRef<number | null>(null)
@@ -173,12 +175,6 @@ export default function CandlestickChart({
       animIdRef.current = requestAnimationFrame(animatePriceLine)
     }
 
-    // ---- Tick-by-tick line: one point per exchange second (LW Charts time is integer seconds) ----
-    const tickLineSeries = tickLineSeriesRef.current
-    if (tickLineSeries && normTs !== null) {
-      tickLineSeries.update({ time: Math.floor(normTs) as Time, value: price })
-    }
-
     // ---- Authoritative candle update: exchange time -> timeframe bucket (see lib/candles) ----
     const series = candleSeriesRef.current
     const lastC = lastCandleRef.current
@@ -239,16 +235,6 @@ export default function CandlestickChart({
     const mSeries = candleSeries
     markerSeriesRef.current = mSeries
 
-    // ---- Tick-by-tick line series (hidden by default, toggleable) ----
-    const tickLine = chart.addLineSeries({
-      color: colors.tickLine,
-      lineWidth: 1,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      visible: showTickLine,
-    })
-    tickLineSeriesRef.current = tickLine
-
     // ---- Animated price line (horizontal dashed line at latest bid/last) ----
     const priceLine = candleSeries.createPriceLine({
       price: 0,
@@ -296,7 +282,10 @@ export default function CandlestickChart({
           const st = Array.isArray(trades) ? trades.filter((t: any) => t.symbol === symbol) : []
           const available = new Set(candleSeries.data().map(bar => bar.time))
           const markers = st.flatMap((t: any) => {
-            const stamp = normalizeTime(t.filled_at || t.timestamp)
+            const executionTime = t.filled_at || t.timestamp
+            // Older persisted NSE fills are stored as naive UTC, not browser-local time.
+            const stamp = normalizeTime(typeof executionTime === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(executionTime)
+              ? `${executionTime}Z` : executionTime)
             if (stamp == null) return []
             const time = bucketStart(stamp, chartInterval, isCrypto) as Time
             if (!available.has(time)) return []
@@ -308,7 +297,11 @@ export default function CandlestickChart({
               text: `${t.side?.toUpperCase() || ''} ${t.quantity || ''}`, size: 2,
             }]
           }).sort((a: any, b: any) => Number(a.time) - Number(b.time))
-          if (markers.length) mSeries.setMarkers(markers)
+          mSeries.setMarkers(markers)
+          if (chartContainerRef.current) {
+            chartContainerRef.current.dataset.buyMarkers = String(markers.filter((m: any) => m.shape === 'arrowUp').length)
+            chartContainerRef.current.dataset.sellMarkers = String(markers.filter((m: any) => m.shape === 'arrowDown').length)
+          }
         } catch (err) { if (!controller.signal.aborted) console.error('trade marker load failed', err) }
       } catch (e: any) { if (!controller.signal.aborted) setError(e.message || 'Failed') }
       finally { if (!controller.signal.aborted) setLoading(false) }
@@ -333,7 +326,6 @@ export default function CandlestickChart({
       rafIdRef.current = animIdRef.current = null
       tickQueueRef.current = null
       candleSeriesRef.current = markerSeriesRef.current = null
-      tickLineSeriesRef.current = null
       volumeSeriesRef.current = null
       chartRef.current = null
       chart.remove()
@@ -341,9 +333,7 @@ export default function CandlestickChart({
   }, [symbol, chartPeriod, chartInterval, chartKey])  // colors NOT in deps — handled below
 
   // Tick-line visibility — apply immediately without rebuild
-  useEffect(() => {
-    tickLineSeriesRef.current?.applyOptions({ visible: showTickLine })
-  }, [showTickLine])
+
 
   // Theme without rebuild — update live options only
   useEffect(() => {
@@ -376,7 +366,16 @@ export default function CandlestickChart({
           const data = JSON.parse(event.data)
           if (data.heartbeat) return
           const tick = data[symbol]
-          if (!tick?.last_price) return
+          const price = Number(tick?.last_price)
+          const seconds = normalizeTime(tick?.timestamp)
+          if (!Number.isFinite(price) || price <= 0 || seconds == null) return
+          const ms = seconds * 1000
+          const points = tickPoints.current
+          const last = points[points.length - 1]
+          if (!last || ms >= last.ms) {
+            if (!last || ms !== last.ms || price !== last.price) points.push({ ms, price })
+            if (points.length > MAX_POINTS) points.splice(0, MAX_POINTS / 4)
+          }
           enqueueTick({ price: tick.last_price, timestamp: tick.timestamp, source: tick.source, provider_ts: tick.provider_ts, ingest_ts: tick.ingest_ts, send_wall_ms: tick.send_wall_ms } as any)
         } catch (err) { console.error('price-stream message error', err) }
       }
@@ -448,6 +447,7 @@ export default function CandlestickChart({
             onClick={() => setShowTickLine(v => !v)}
             className={clsx("px-2 py-1 text-xs rounded",
               showTickLine ? "bg-[var(--accent)]/10 text-[var(--accent)]" : "bg-[var(--surface-2)] text-[var(--text-3)]")}
+            aria-label="Tick view" aria-pressed={showTickLine}
           >T</button>
           {ingestLatencyMs !== null && (
             <span className="text-[10px] text-[var(--text-3)] tabular-nums">{ingestLatencyMs}ms</span>
@@ -465,7 +465,8 @@ export default function CandlestickChart({
           </span>
         </div>
       </div>
-      <div ref={chartContainerRef} className="w-full" style={{ minHeight: '420px' }}>
+      {showTickLine && <TickChart key={symbol} points={tickPoints} />}
+      <div ref={chartContainerRef} className="relative w-full" style={{ minHeight: '420px' }}>
         {loading && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-[var(--surface-1)]" style={{ minHeight: '420px' }}>
             <div className="flex flex-col items-center gap-2">

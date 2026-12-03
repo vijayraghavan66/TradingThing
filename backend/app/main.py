@@ -52,10 +52,15 @@ async def lifespan(app: FastAPI):
         return
     await scheduler.start()
     from app.api.intel import start_shadow, stop_shadow
+    from app.engine.continuous_risk import start_risk
+    risk_tasks = start_risk(scheduler)
     try:
         await start_shadow()
         yield
     finally:
+        for task in risk_tasks:
+            task.cancel()
+        await asyncio.gather(*risk_tasks, return_exceptions=True)
         await stop_shadow()
         if _nse_poller_task:
             _nse_poller_task.cancel()

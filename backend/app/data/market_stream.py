@@ -67,6 +67,7 @@ class StreamTick:
             "ask": self.ask,
             "volume": self.volume,
             "source": self.source,
+            "exchange_timestamp_provided": bool(self.exchange_ts),
             "timestamp": self.exchange_ts or datetime.now(timezone.utc).isoformat(),
             "provider_ts": self.provider_ts,
             "ingest_ts": self.ingest_ts,

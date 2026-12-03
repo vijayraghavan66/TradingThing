@@ -11,7 +11,13 @@ def book():
     global _book
     if _book is None:
         _book = ShadowBook(os.environ.get("SHADOW_DB", os.path.join(os.path.dirname(__file__), "..", "..", "shadow.db")))
-        for n, m, c in (("shadow-crypto-det", "crypto", "1000"), ("shadow-nse-det", "nse", "100000")): _book.create(n, m, c)
+        for n, m, c in (("shadow-crypto-det", "crypto", "1000"), ("shadow-nse-det", "nse", "100000")):
+            _book.create(n, m, c)
+            for strategy in ('momentum', 'mean_reversion', 'breakout', 'ema_rsi'):
+                candidate = f'shadow-{m}-{strategy}'
+                _book.create(candidate, m, c)
+                with _book.lock:
+                    _book.db.execute('insert or ignore into shadow_config values(?,?,?,1)', (candidate, 'scalping', strategy))
     return _book
 
 @router.get("/profiles")
@@ -110,6 +116,6 @@ def snapshot():
                 rows.append(dict(b.summary(name, prices), profile=profile, strategy=strategy, enabled=bool(enabled),
                                  accepted_events=runner.events if runner else 0,
                                  stale_positions=[s for s in positions if s not in marks or now - marks[s][1] > 60],
-                                 decisions=[v for (n, _), v in dict(runner.last_signals).items() if n == name] if runner else [],
+                                 decisions=b.decisions(name),
                                  fills=b.fills(name)))
     return rows

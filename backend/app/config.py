@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     MAX_POSITION_SIZE_PERCENT: float = 10.0
     MAX_DAILY_LOSS_PERCENT: float = 5.0
     MAX_OPEN_ORDERS: int = 10
+    # An existing position has no inferred stop or target. Zero means unconfigured.
+    NSE_STOP_LOSS_PERCENT: float = 0.0
+    NSE_TAKE_PROFIT_PERCENT: float = 0.0
+    CRYPTO_STOP_LOSS_PERCENT: float = 0.0
+    CRYPTO_TAKE_PROFIT_PERCENT: float = 0.0
 
     # Market Data
     DEFAULT_SYMBOL: str = "RELIANCE.NS"

@@ -442,7 +442,7 @@ class KrakenProvider:
                             sym, tick["last_price"], source="kraken_ws",
                             bid=bid, ask=ask, volume=tick["volume_24h"],
                             provider_ts=provider_ts,
-                            exchange_ts=tick["exchange_ts"] or tick["timestamp"],
+                            exchange_ts=tick["exchange_ts"],
                         )
 
         # Reconnect on close (exponential backoff, indefinite retry)

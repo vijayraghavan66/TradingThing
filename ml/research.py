@@ -45,7 +45,7 @@ def panel(tf, hmin):
     df["y"] = np.where(df.fwd > LABEL_COST, 2, np.where(df.fwd < -LABEL_COST, 0, 1))
     return df.sort_values("ent_t").reset_index(drop=True), h
 
-def simulate(sig, sc, market):
+def simulate(sig, sc, market, exits=None):
     """Orders enter at the next bar open; existing holdings mark to observed bars.
 
     Maker entry is an OHLC touch proxy, not a guarantee of real queue priority.
@@ -69,6 +69,8 @@ def simulate(sig, sc, market):
         positions[r.sym] = (r.ext_t, qty, budget, t, r.ext_c)
 
     entries = {t: list(rs.itertuples()) for t, rs in sig.groupby('ent_t', sort=False)}
+    exit_signals = set() if exits is None else set(zip(exits.ent_t, exits.sym))
+    exit_counts = {'strategy': 0, 'max_hold': 0}
     closes = {}
     marks = {}
     makers = []
@@ -81,9 +83,16 @@ def simulate(sig, sc, market):
                 continue
             buy(r, r.ent_o, t)
         makers = []
+        opens = dict(zip(bars.sym, bars.ent_o))
+        sold = set()
         for sym, (exit_t, qty, cost, entry_t, exit_price) in list(positions.items()):
-            if exit_t > t:
+            strategy_exit = t < exit_t and (t, sym) in exit_signals and sym in opens
+            if not strategy_exit and exit_t > t:
                 continue
+            if strategy_exit:
+                exit_price = opens[sym]
+            exit_counts['strategy' if strategy_exit else 'max_hold'] += 1
+            sold.add(sym)
             proceeds = qty * exit_price * (1 - S['slip']) * (1 - S['fee_x'])
             cash += proceeds
             trades.append((proceeds - cost, (t - entry_t) / 60, cost))
@@ -91,6 +100,8 @@ def simulate(sig, sc, market):
         for r in bars.itertuples():
             marks[r.sym] = r.ent_o
         for r in entries.get(t, ()):
+            if r.sym in sold or (t, r.sym) in exit_signals:
+                continue
             if S['entry'] == 'maker':
                 if r.ext_t > t + r.bar_seconds:
                     makers.append(r)
@@ -101,12 +112,13 @@ def simulate(sig, sc, market):
         closes = dict(zip(bars.sym, bars.ent_c))
         curve.append(equity())
     for sym, (exit_t, qty, cost, entry_t, exit_price) in sorted(positions.items(), key=lambda item: item[1][0]):
+        exit_counts['max_hold'] += 1
         proceeds = qty * exit_price * (1 - S['slip']) * (1 - S['fee_x'])
         cash += proceeds
         trades.append((proceeds - cost, (exit_t - entry_t) / 60, cost))
         del positions[sym]
         curve.append(equity())
-    return metrics(trades, curve, missed + len(makers))
+    return dict(metrics(trades, curve, missed + len(makers)), exit_reasons=exit_counts)
 
 def metrics(trades, eq, missed=0):
     if not trades: return dict(trades=0, net_return_pct=0.0, max_dd_pct=0.0, profit_factor=None, expectancy_pct=None, win_rate_pct=None, avg_hold_min=None, missed_maker=missed)
@@ -140,8 +152,8 @@ def fit(kind, X, tr, va):
                            thread_count=8, verbose=0, early_stopping_rounds=30, classes_count=3)
     m.fit(tr[X], tr.y, eval_set=(va[X], va.y)); return m
 
-def prob_buy(m, d, X):
-    p = m.predict_proba(d[X]); cls = list(m.classes_); return p[:, cls.index(2)] if 2 in cls else np.zeros(len(d))
+def score(m, d, X, label=2):
+    p = m.predict_proba(d[X]); cls = list(m.classes_); return p[:, cls.index(label)] if label in cls else np.zeros(len(d))
 
 def run_config(tf, hmin, kinds):
     df, h = panel(tf, hmin); X = [c for c in df.columns if c not in ("t", "sym", "ent_t", "ent_o", "ent_l", "ent_c", "bar_seconds", "ext_c", "ext_t", "fwd", "y")]
@@ -155,34 +167,41 @@ def run_config(tf, hmin, kinds):
     def segment(a, b):
         return df[(df.ent_t >= a) & (df.ent_t < b)]
 
-    def sim(signals, scenario, windows):
+    def sim(signals, scenario, windows, exits=None):
         market = pd.concat([segment(a, b) for a, b in windows])
         clean = pd.concat([signals[(signals.ent_t >= a) & (signals.ext_t < b)] for a, b in windows])
-        return simulate(clean, scenario, market)
+        return simulate(clean, scenario, market, exits)
+
+    rule_exits = {
+        'momentum': df.ret12 < 0, 'mean_reversion': df.rsi >= 50,
+        'vol_breakout': df.ret12 < 0,
+        'regime_momentum': (df.ret12 < 0) | (df.ema200_dist <= 0),
+        'regime_meanrev': (df.rsi >= 50) | (df.ema200_dist <= 0),
+    }
 
     res = {"provenance": "Binance public USDT pairs: Kraken USD proxy, not exchange-specific validation",
            "score_calibration": "uncalibrated", "tf": tf, "h_min": hmin, "rows": len(df)}
     te = segment(*final)
     rl = rules(df)
-    res["rules"] = {n: {sc: {"wf": sim(df[rule], sc, wins),
-                             "test": sim(df[rule], sc, [final])} for sc in SCEN} for n, rule in rl.items()}
+    res["rules"] = {n: {sc: {"wf": sim(df[rule], sc, wins, df[rule_exits[n]]),
+                             "test": sim(df[rule], sc, [final], df[rule_exits[n]])} for sc in SCEN} for n, rule in rl.items()}
     res["majority_acc_test"] = round(float(te.y.value_counts(normalize=True).max()), 3)
     res["ml"] = {}
     for kind in kinds:
         t = time.time(); oos = []
         for a, b in wins:
-            tr, va = train_val(a); m = fit(kind, X, tr, va); w = df[(df.ent_t >= a) & (df.ent_t < b)].copy(); w["p"] = prob_buy(m, w, X); oos.append(w)
+            tr, va = train_val(a); m = fit(kind, X, tr, va); w = df[(df.ent_t >= a) & (df.ent_t < b)].copy(); w["p"] = score(m, w, X); w["sell"] = score(m, w, X, 0); oos.append(w)
         oos = pd.concat(oos); best = None
         for th in (0.4, 0.5, 0.6):                         # threshold chosen on walk-forward only, never on test
-            r = sim(oos[oos.p >= th], "taker_0.40", wins)["net_return_pct"]
+            r = sim(oos[oos.p >= th], "taker_0.40", wins, oos[oos.sell >= th])["net_return_pct"]
             if best is None or r > best[1]: best = (th, r)
         th = best[0]; tr, va = train_val(final[0]); m = fit(kind, X, tr, va)
-        te = te.copy(); te["p"] = prob_buy(m, te, X); pred_acc = float(((te.p >= .5).astype(int) * 2 == te.y.clip(upper=2).where(te.y == 2, 0)).mean())
+        te = te.copy(); te["p"] = score(m, te, X); te["sell"] = score(m, te, X, 0); pred_acc = float(((te.p >= .5).astype(int) * 2 == te.y.clip(upper=2).where(te.y == 2, 0)).mean())
         res["ml"][kind] = {"threshold": th, "best_iter": int(getattr(m, "best_iteration_", None) or m.get_best_iteration()),
                            "fit_seconds": round(time.time() - t, 1), "buy_precision_test": round(float((te[te.p >= th].y == 2).mean()), 3) if (te.p >= th).any() else None,
                            "buy_signals_test": int((te.p >= th).sum()),
-                           "scenarios": {sc: {"wf": sim(oos[oos.p >= th], sc, wins), "test": sim(te[te.p >= th], sc, [final]),
-                                              "test_regime": sim(te[(te.p >= th) & (te.ema200_dist > 0)], sc, [final])} for sc in SCEN}}
+                           "scenarios": {sc: {"wf": sim(oos[oos.p >= th], sc, wins, oos[oos.sell >= th]), "test": sim(te[te.p >= th], sc, [final], te[te.sell >= th]),
+                                              "test_regime": sim(te[(te.p >= th) & (te.ema200_dist > 0)], sc, [final], te[te.sell >= th])} for sc in SCEN}}
         if kind == "lgbm":
             row = te[X].iloc[[0]]; lat = []
             for _ in range(300): s0 = time.perf_counter(); m.predict_proba(row); lat.append((time.perf_counter() - s0) * 1e3)

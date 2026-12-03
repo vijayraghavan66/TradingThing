@@ -1,7 +1,8 @@
 """Live, isolated strategy runner. No operational executor or database imports."""
 import asyncio
 from collections import defaultdict, deque
-from datetime import datetime
+from decimal import Decimal
+from app.engine.quote_safety import exchange_epoch
 from math import isfinite
 import time
 
@@ -30,16 +31,11 @@ class ShadowRunner:
         symbol = event['symbol']
         try:
             price = float(event['last_price'])
-            stamp = event['timestamp']
-            try:
-                epoch = float(stamp)
-                if epoch >= 1e11:
-                    epoch /= 1000
-            except ValueError:
-                dt = datetime.fromisoformat(stamp)
-                if dt.tzinfo is None:
-                    return
-                epoch = dt.timestamp()
+            if event.get('exchange_timestamp_provided') is False:
+                return
+            epoch = exchange_epoch(event['timestamp'])
+            if epoch is None:
+                return
             if (not isfinite(price) or price <= 0 or not -2 <= now - epoch <= 60
                 or not -2 <= now - event['ingest_wall_ms'] / 1000 <= 60
                 or epoch < self.last_epoch.get(symbol, 0)):
@@ -56,6 +52,8 @@ class ShadowRunner:
         self.events += 1
         for name, profile, strategy, enabled in self.book.configurations(self.market):
             exits = self.book.check_exits(name, {symbol: bid or price}, profile, now, 60, {symbol: epoch})
+            for exit_symbol, outcome in exits:
+                self.book.record_decision(name, dict(symbol=exit_symbol, created_at=now, action='SELL', strategy='risk', outcome=outcome))
             if not enabled or exits:
                 continue
             # Close a sampled price bucket only when the next real bucket arrives.
@@ -81,10 +79,11 @@ class ShadowRunner:
                 if bid and ask and (ask / bid - 1) + signal.est_cost >= signal.expected_return:
                     outcome = 'rejected:spread_and_cost'
                 else:
-                    outcome = self.book.buy(name, signal, ask or price, f'{name}:{symbol}:{bucket}:buy', profile=profile, now=now)
+                    outcome = self.book.buy(name, signal, ask or price, f'{name}:{symbol}:{bucket}:buy', max_pos=2, alloc=Decimal('0.05'), profile=profile, now=now)
             else:
                 outcome = 'hold'
             self.last_signals[key] = dict(signal.to_dict(), outcome=outcome)
+            self.book.record_decision(name, self.last_signals[key])
 
     async def run(self):
         async for event in self.stream.subscribe(self.symbols):

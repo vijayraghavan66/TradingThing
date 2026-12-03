@@ -36,7 +36,7 @@ class CryptoTransactionError(Exception):
 
 class CryptoExecutor:
     async def execute(self, db, *, symbol, side, quantity, is_autonomous=False,
-                      expected_return=None, request_id=None):
+                      expected_return=None, request_id=None, exit_guard=None):
         if symbol not in KRAKEN_SYMBOLS or side not in ('buy', 'sell'):
             raise CryptoTransactionError('Invalid symbol or side')
         try:
@@ -84,6 +84,8 @@ class CryptoExecutor:
             positions = list(await db.scalars(select(CryptoPosition).filter_by(portfolio_id=pf.id)))
             position = next((p for p in positions if p.symbol == symbol), None)
             price = ask if side == 'buy' else bid
+            if exit_guard is not None and (side != 'sell' or not position or not exit_guard(position, price)):
+                raise CryptoTransactionError('Risk exit no longer applicable', 409)
             notional = money(qty * price)
             if notional <= 0:
                 raise CryptoTransactionError('Order notional below one cent')

@@ -1,7 +1,7 @@
 """Transactional order execution — single pipeline for manual & autonomous trading.
 
 Guarantees:
-  - Application-level serialization via asyncio.Lock (per-portfolio)
+  - SQLite BEGIN IMMEDIATE serializes portfolio reads and writes
   - Database-level UNIQUE(portfolio_id, symbol) on positions as safety net
   - Single database transaction per order (no intermediate commits)
   - Atomic rollback on any failure
@@ -11,17 +11,17 @@ Guarantees:
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.logging import get_logger
 from app.core.market_calendar import market_status
 from app.data import get_current_price_auto, get_data_mode, upstox_client
+from app.engine.quote_safety import fresh
 from app.engine.execution import OrderExecutor, _round_paise
 from app.models.order import Order, OrderSide, OrderStatus, OrderType
 from app.models.portfolio import Portfolio
@@ -54,10 +54,8 @@ class TransactionExecutor:
     Every order — manual via REST or autonomous via AutoTrader — flows
     through this same method.  All validation, accounting and state
     mutation happen inside one database transaction protected by an
-    application-level lock and a database-level unique constraint.
+    database writer reservation and a unique constraint.
     """
-
-    _locks: Dict[int, asyncio.Lock] = {}
 
     def __init__(self) -> None:
         self._order_executor = OrderExecutor()
@@ -77,6 +75,7 @@ class TransactionExecutor:
         strategy_name: Optional[str] = None,
         reasoning: Optional[str] = None,
         is_autonomous: bool = False,
+        exit_guard=None,
     ) -> Dict[str, Any]:
         """Execute an order atomically.
 
@@ -87,23 +86,39 @@ class TransactionExecutor:
         The API layer converts this to ``HTTPException``; the auto-trader
         catches it and logs a warning.
         """
-        # Guard: must have an active portfolio id BEFORE acquiring the lock
-        portfolio_id = await self._resolve_portfolio_id(db)
-
-        lock = self._get_lock(portfolio_id)
-        async with lock:
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+            raise TransactionExecutionError('Expected a positive whole-share quantity')
+        mode = get_data_mode()
+        if is_autonomous and mode != 'live':
+            raise TransactionExecutionError('Autonomous execution requires live mode')
+        if mode == 'live':
+            if not market_status().get('is_open'):
+                raise TransactionExecutionError('Market is closed')
+            quote = await upstox_client.get_quote(symbol) if upstox_client.auth_valid else None
+            quote = quote or {}
+            current_price = quote.get('last_price')
+        else:
+            quote = {}
+            current_price = await get_current_price_auto(symbol)
+        from math import isfinite
+        if current_price is None or not isfinite(float(current_price)) or float(current_price) <= 0:
+            raise TransactionExecutionError('No valid price available')
+        current_price = float(current_price)
+        try:
+            await db.execute(text('BEGIN IMMEDIATE'))
+            portfolio_id = await self._resolve_portfolio_id(db)
+            if get_data_mode() != mode or (mode == 'live' and (
+                not market_status().get('is_open') or not upstox_client.auth_valid or
+                not fresh(quote.get('exchange_timestamp'), settings.STALE_DATA_SECONDS)
+            )):
+                raise TransactionExecutionError('Market unavailable or symbol quote is stale')
             return await self._execute_locked(
-                db=db,
-                portfolio_id=portfolio_id,
-                symbol=symbol,
-                side=side,
-                quantity=quantity,
-                order_type=order_type,
-                limit_price=limit_price,
-                strategy_name=strategy_name,
-                reasoning=reasoning,
-                is_autonomous=is_autonomous,
+                db, portfolio_id, symbol, side, quantity, order_type, limit_price,
+                strategy_name, reasoning, is_autonomous, current_price, exit_guard,
             )
+        except BaseException:
+            await db.rollback()
+            raise
 
     # ------------------------------------------------------------------
     # Locked execution (the "serialisable" region)
@@ -120,6 +135,8 @@ class TransactionExecutor:
         strategy_name: Optional[str],
         reasoning: Optional[str],
         is_autonomous: bool,
+        current_price: float,
+        exit_guard,
     ) -> Dict[str, Any]:
 
         # ---- 1. Read portfolio + positions (within lock) ----
@@ -137,20 +154,6 @@ class TransactionExecutor:
 
         existing = next((p for p in all_positions if p.symbol == symbol), None)
         position_count = len(all_positions)
-
-        # ---- 2. Validate mode & data freshness ----
-        mode = get_data_mode()
-        if mode == "live":
-            ms = market_status()
-            if not ms.get("is_open", True):
-                raise TransactionExecutionError(
-                    f"Market is closed (IST {ms.get('ist_time', '?')}) — next session {ms.get('next_session', '?')}"
-                )
-            if upstox_client.is_stale(settings.STALE_DATA_SECONDS):
-                raise TransactionExecutionError(
-                    "Market data is stale — quotes older than "
-                    f"{settings.STALE_DATA_SECONDS} s"
-                )
 
         # ---- 3. Side-specific invariants ----
         if side == "buy":
@@ -176,12 +179,8 @@ class TransactionExecutor:
         else:
             raise TransactionExecutionError(f"Unknown side: {side}")
 
-        # ---- 4. Price ----
-        current_price = await get_current_price_auto(symbol)
-        if current_price is None:
-            raise TransactionExecutionError(
-                f"No live price available for {symbol}"
-            )
+        if exit_guard is not None and (side != 'sell' or not exit_guard(existing, current_price)):
+            raise TransactionExecutionError('Risk exit no longer applicable', 409)
 
         # ---- 5. Cash check (buy-side) ----
         if side == "buy":
@@ -333,12 +332,6 @@ class TransactionExecutor:
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
-    @staticmethod
-    def _get_lock(portfolio_id: int) -> asyncio.Lock:
-        if portfolio_id not in TransactionExecutor._locks:
-            TransactionExecutor._locks[portfolio_id] = asyncio.Lock()
-        return TransactionExecutor._locks[portfolio_id]
-
     @staticmethod
     async def _resolve_portfolio_id(db: AsyncSession) -> int:
         result = await db.execute(

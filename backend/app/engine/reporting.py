@@ -280,53 +280,36 @@ class DailyReport:
         trades: List[Dict] = []
         equity_curve: List[Dict] = []
 
-        for i in range(40, len(df)):
+        pending = 'hold'
+        basis = 0.0
+        equity = initial_capital
+        for i in range(min(40, len(df)), len(df)):
             row = df.iloc[i]
-            price = float(row["close"])
-
-            # Use the last 40 days as warmup
-            window = df.iloc[: i + 1]
-
-            signal = strategy.generate_signals_sync(window, price, symbol)
-            signal_type = signal.get("signal_type", "hold")
-
-            # Simulate execution
-            if signal_type == "buy" and position == 0:
-                qty = int(cash * 0.1 / price)
-                if qty > 0:
-                    fill_value = qty * price
-                    txn = executor.calculate_transaction_costs(fill_value)
-                    cash -= (fill_value + txn)
+            opening, close = float(row['open']), float(row['close'])
+            slip = executor.slippage_percent / 100
+            if pending == 'buy' and position == 0:
+                fill = opening * (1 + slip)
+                qty = int(cash * .1 / fill)
+                cost = qty * fill
+                fee = executor.calculate_transaction_costs(cost)
+                if qty and cost + fee <= cash:
+                    basis = cost + fee
+                    cash -= basis
                     position = qty
-                    trades.append({
-                        "bar": i,
-                        "side": "buy",
-                        "price": price,
-                        "qty": qty,
-                        "txn": txn,
-                    })
-
-            elif signal_type == "sell" and position > 0:
-                fill_value = position * price
-                txn = executor.calculate_transaction_costs(fill_value)
-                entry_txn = sum(t["txn"] for t in trades if t["side"] == "buy")
-                pnl = (fill_value - txn) - (position * trades[0]["price"] + entry_txn)
-                cash += (fill_value - txn)
-                trades.append({
-                    "bar": i,
-                    "side": "sell",
-                    "price": price,
-                    "qty": position,
-                    "txn": txn,
-                    "pnl": round(pnl, 2),
-                })
+                    trades.append(dict(bar=i, side='buy', price=fill, qty=qty, txn=fee))
+            elif pending == 'sell' and position > 0:
+                fill = opening * (1 - slip)
+                value = position * fill
+                fee = executor.calculate_transaction_costs(value)
+                cash += value - fee
+                trades.append(dict(bar=i, side='sell', price=fill, qty=position, txn=fee,
+                                   pnl=round(value - fee - basis, 2)))
                 position = 0
-
-            equity = cash + (position * price if position > 0 else 0)
-            equity_curve.append({
-                "date": str(df.index[i]),
-                "equity": round(equity, 2),
-            })
+                basis = 0.0
+            equity = cash + position * close
+            equity_curve.append(dict(date=str(df.index[i]), equity=round(equity, 2)))
+            signal = await strategy.generate_signals(df.iloc[:i+1].copy(), close, symbol)
+            pending = signal.get('signal_type', 'hold')
 
         # Metrics
         total_pnl = round(equity - initial_capital, 2) if equity_curve else 0

@@ -1,6 +1,6 @@
 """Isolated experimental portfolios. Own SQLite file; never touches the operational DB."""
 from __future__ import annotations
-import sqlite3, time, threading
+import json, sqlite3, time, threading
 from decimal import Decimal as D, ROUND_HALF_UP
 from app.intel.signal import COSTS, StandardSignal, PROFILES
 
@@ -16,6 +16,8 @@ class ShadowBook:
         create table if not exists positions(name text, symbol text, qty text, entry text, entry_fee text, opened real, stop text, take text, peak text, primary key(name,symbol));
         create table if not exists fills(id integer primary key, name text, symbol text, side text, qty text, price text, fee text, pnl text, reason text, ts real, key text unique);
         create table if not exists shadow_config(name text primary key, profile text, strategy text, enabled integer);
+        create table if not exists decisions(id integer primary key, name text, symbol text, ts real, payload text);
+        create index if not exists shadow_decisions_name on decisions(name,id);
         create table if not exists promotion(strategy text primary key, status text, note text, ts real);
         """)
     def create(self, name, market, capital):
@@ -31,6 +33,17 @@ class ShadowBook:
             return self.db.execute("""select p.name, coalesce(c.profile,'intraday'),
                 coalesce(c.strategy,'momentum'), coalesce(c.enabled,0)
                 from portfolios p left join shadow_config c on c.name=p.name where p.market=? order by p.name""", (market,)).fetchall()
+
+    def record_decision(self, name, decision):
+        with self.lock:
+            self.db.execute('insert into decisions(name,symbol,ts,payload) values(?,?,?,?)',
+                            (name, decision['symbol'], decision['created_at'], json.dumps(decision, allow_nan=False)))
+            self.db.execute('delete from decisions where name=? and id <= coalesce((select id from decisions where name=? order by id desc limit 1 offset 1000),0)', (name, name))
+
+    def decisions(self, name):
+        with self.lock:
+            return [json.loads(row[0]) for row in self.db.execute(
+                'select payload from decisions where name=? order by id desc limit 100', (name,))]
 
     def fills(self, name):
         with self.lock:

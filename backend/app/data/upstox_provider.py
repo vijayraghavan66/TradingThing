@@ -287,7 +287,7 @@ class UpstoxClient:
         """Fetch OHLCV from V3 historical-candle endpoint.
 
         Daily:     /v3/historical-candle/{key}/days/1/{to_date}/{from_date}
-        Intraday:  /v3/historical-candle/intraday/{key}/minutes/5/{to_date}/{from_date}
+        Intraday:  /v3/historical-candle/intraday/{key}/minutes/5
 
         Uses direct HTTP requests for reliable URL path control.
         Deduplicates and sorts candles on the API timestamp.
@@ -310,26 +310,26 @@ class UpstoxClient:
             unit = "days"
             step = 1
 
-        # Intraday candles use a different URL prefix
-        prefix = ""  # dated historical endpoint supports minutes/hours/days/weeks/months
-        if prefix:
-            # /v3/historical-candle/intraday/{key}/minutes/5/{to_date}/{from_date}
-            url = f"{UPSTOX_V3_BASE}/v3/historical-candle/intraday/{instrument_key}/{unit}/{step}/{to_str}/{from_str}"
-        else:
-            # /v3/historical-candle/{key}/days/1/{to_date}/{from_date}
-            url = f"{UPSTOX_V3_BASE}/v3/historical-candle/{instrument_key}/{unit}/{step}/{to_str}/{from_str}"
-
+        url = f"{UPSTOX_V3_BASE}/v3/historical-candle/{instrument_key}/{unit}/{step}/{to_str}/{from_str}"
         import requests
-        headers = {
-            "Accept": "application/json",
-            "Authorization": f"Bearer {self.token}",
-        }
-        logger.debug("V3 historical URL: %s", url)
+        from zoneinfo import ZoneInfo
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {self.token}"}
+
+        async def fetch(url):
+            response = await asyncio.to_thread(requests.get, url, headers=headers, timeout=15)
+            response.raise_for_status()
+            return response.json()
 
         try:
-            r = requests.get(url, headers=headers, timeout=30)
-            r.raise_for_status()
-            data = r.json()
+            data = await fetch(url)
+            # Upstox dated intraday history can omit today's completed session.
+            if unit in ('minutes', 'hours') and end_date.astimezone(ZoneInfo('Asia/Kolkata')).date() == datetime.now(ZoneInfo('Asia/Kolkata')).date():
+                try:
+                    today = await fetch(f"{UPSTOX_V3_BASE}/v3/historical-candle/intraday/{instrument_key}/{unit}/{step}")
+                    if today.get('status') == 'success' and data.get('status') == 'success':
+                        data['data']['candles'].extend(today.get('data', {}).get('candles', []))
+                except requests.RequestException as exc:
+                    logger.warning('Current session candles unavailable for %s: %s', symbol, type(exc).__name__)
 
             if data.get("status") == "success":
                 candle_data = data.get("data", {}).get("candles", [])
@@ -350,7 +350,7 @@ class UpstoxClient:
                 df.attrs["source"] = "upstox_v3"
                 logger.info(
                     "V3 historical: %d candles for %s (unit=%s step=%s, intraday=%s)",
-                    len(df), symbol, unit, step, bool(prefix),
+                    len(df), symbol, unit, step, unit in ("minutes", "hours"),
                 )
                 return df
             else:

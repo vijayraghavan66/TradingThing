@@ -41,7 +41,7 @@ git rm -qr .
 # Export only tracked source paths that match narrow path/type policies.
 while IFS= read -r -d '' rel; do
   case "$rel" in
-    README.md|.gitignore|start.sh|scripts/manage.sh|scripts/publish.sh|launchd/com.papertrading.*.plist|backend/.env.example|backend/README.md|backend/requirements.txt|backend/pyproject.toml|backend/start_server.py|backend/app/*.py|backend/tests/*.py|frontend/.env.local.example|frontend/README.md|frontend/package.json|frontend/package-lock.json|frontend/next-env.d.ts|frontend/tsconfig.json|frontend/*config.js|frontend/jest.setup.js|frontend/src/*.ts|frontend/src/*.tsx|frontend/src/*.css|ml/*.py|ml/.gitignore)
+    README.md|RECOVERY_CHECKLIST.md|.gitignore|start.sh|scripts/manage.sh|scripts/publish.sh|launchd/com.papertrading.*.plist|backend/.env.example|backend/README.md|backend/requirements.txt|backend/pyproject.toml|backend/start_server.py|backend/app/*.py|backend/tests/*.py|frontend/.env.local.example|frontend/README.md|frontend/package.json|frontend/package-lock.json|frontend/next-env.d.ts|frontend/tsconfig.json|frontend/*config.js|frontend/jest.setup.js|frontend/src/*.ts|frontend/src/*.tsx|frontend/src/*.css|ml/*.py|ml/.gitignore)
       src="$ROOT_DIR/$rel"
       [ -f "$src" ] || continue
       [ ! -L "$src" ] || { echo "Symlink rejected: $rel" >&2; exit 2; }

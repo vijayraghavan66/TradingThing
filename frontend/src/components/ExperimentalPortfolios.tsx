@@ -49,7 +49,7 @@ export default function ExperimentalPortfolios() {
         <label>Strategy <select disabled={busy} value={row.strategy} onChange={e => void update(row, {strategy:e.target.value})}>{strategies.map(s => <option key={s}>{s}</option>)}</select></label>
         <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void update(row, {enabled:!row.enabled})}>{row.enabled ? 'Pause experimental entries' : 'Enable experimental entries'}</button>
       </div>
-      {row.decisions.map(d => <p key={d.symbol}>{d.symbol} · {d.action} · {d.outcome} — {d.rejection || d.rationale}</p>)}
+      {row.decisions.slice(0, 12).map((d, i) => <p key={`${d.symbol}-${i}`}>{d.symbol} · {d.action} · {d.outcome} — {d.rejection || d.rationale}</p>)}
     </article>)}
   </section>
 }
