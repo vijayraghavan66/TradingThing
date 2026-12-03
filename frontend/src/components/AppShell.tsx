@@ -32,14 +32,16 @@ interface AppShellProps {
   children: React.ReactNode
   activeView: View
   onNavigate: (v: View) => void
+  market: 'nse' | 'crypto'
+  onMarket: (market: 'nse' | 'crypto') => void
 }
 
 export default function AppShell({
-  eng, onToggleNse, onToggleCrypto, children, activeView, onNavigate
+  eng, onToggleNse, onToggleCrypto, children, activeView, onNavigate, market, onMarket
 }: AppShellProps) {
   const { portfolio } = usePortfolio()
   const { theme, setTheme } = useTheme()
-  const [navCollapsed, setNavCollapsed] = useState(false)
+  const [navCollapsed, setNavCollapsed] = useState(true)
   const [mounted, setMounted] = useState(false)
   useEffect(() => { setMounted(true) }, [])
 
@@ -68,7 +70,7 @@ export default function AppShell({
   return (
     <div className="flex h-screen overflow-hidden bg-[var(--bg)]">
       {/* Navigation Rail */}
-      <nav className={clsx(
+      <nav aria-label="Main navigation" className={clsx(
         "flex flex-col bg-[var(--sidebar-bg)] border-r border-[var(--border-1)] transition-all duration-200 shrink-0",
         navCollapsed ? "w-14" : "w-52"
       )}>
@@ -80,6 +82,7 @@ export default function AppShell({
             </span>
           )}
           <button
+            aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
             onClick={() => setNavCollapsed(!navCollapsed)}
             className="ml-auto p-1 rounded hover:bg-[var(--surface-3)] text-[var(--text-3)]"
           >
@@ -92,6 +95,8 @@ export default function AppShell({
           {navItems.map(item => (
             <button
               key={item.id}
+              aria-label={item.label}
+              aria-current={activeView===item.id ? 'page' : undefined}
               onClick={() => onNavigate(item.id)}
               className={clsx(
                 "w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-sm transition-colors",
@@ -141,7 +146,8 @@ export default function AppShell({
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         {/* Top Bar */}
-        <header className="h-12 flex items-center px-4 border-b border-[var(--border-1)] bg-[var(--header-bg)] backdrop-blur-sm shrink-0 gap-3">
+        <header className="terminal-topbar border-b border-[var(--border-1)] bg-[var(--header-bg)] shrink-0">
+          <select aria-label="Market workspace" className="input-field" value={market} onChange={e=>onMarket(e.target.value==='crypto'?'crypto':'nse')}><option value="nse">NSE · INR</option><option value="crypto">Crypto · USD</option></select>
           {/* Market Status */}
           <div className="flex items-center gap-1.5">
             <StatusDot
@@ -192,14 +198,13 @@ export default function AppShell({
               eng.dataMode === "live" ? "text-[var(--profit)]" : "text-[var(--warning)]"
             )} />
             <span className="text-xs text-[var(--text-3)]">
-              {eng.dataMode === "live" ? "Upstox V3" : eng.dataMode === "historical" ? "Historical" : "Replay"}
+              {market === 'crypto' ? 'Kraken' : eng.dataMode === 'live' ? 'Upstox' : eng.dataMode === 'historical' ? 'Historical' : 'Replay'}
             </span>
           </div>
 
           {/* WS indicator */}
           <div className="flex items-center gap-1">
-            <StatusDot status={eng.upstoxWs || eng.cryptoWs ? "ok" : "off"} />
-            <span className="text-xs text-[var(--text-3)]">{eng.upstoxWs || eng.cryptoWs ? "WS" : "REST"}</span>
+            <span className="text-xs text-[var(--text-3)]">{market === 'crypto' ? eng.cryptoStale ? 'No fresh data' : eng.cryptoWs ? 'WS connected' : 'WS disconnected' : !eng.marketOpen ? 'NSE closed' : eng.upstoxStale ? 'No fresh data' : eng.upstoxWs ? 'WS connected' : 'WS disconnected'}</span>
           </div>
 
           {/* Spacer */}
@@ -222,6 +227,7 @@ export default function AppShell({
 
           {/* Theme */}
           <button
+            aria-label="Switch color theme"
             onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
             className="p-1.5 rounded-md hover:bg-[var(--surface-3)] text-[var(--text-3)]"
           >

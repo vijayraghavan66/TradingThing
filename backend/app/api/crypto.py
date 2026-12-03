@@ -26,9 +26,15 @@ async def _db():
 @router.get("/portfolio")
 async def crypto_portfolio():
     async with AsyncSessionLocal() as db:
+        return await read_crypto_portfolio(db)
+
+
+async def read_crypto_portfolio(db, create=True):
         result = await db.execute(select(CryptoPortfolio).where(CryptoPortfolio.is_active == True))
         pf = result.scalars().one_or_none()
         if not pf:
+            if not create:
+                return None
             pf = CryptoPortfolio(initial_capital=1000.0, cash_balance=1000.0)
             db.add(pf)
             await db.commit()

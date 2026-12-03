@@ -25,12 +25,19 @@ router = APIRouter()
 
 
 @router.get("")
-async def get_portfolio(db: AsyncSession = Depends(get_db)):
-    """Get current portfolio state with accurate accounting."""
+async def portfolio_endpoint(db: AsyncSession = Depends(get_db)):
+    return await get_portfolio(db)
+
+
+async def get_portfolio(db: AsyncSession, create=True):
+    """Value the active book without changing persisted position marks."""
+    from app.data import get_data_mode
     result = await db.execute(select(Portfolio).where(Portfolio.is_active == True))
     portfolio = result.scalars().first()
 
     if not portfolio:
+        if not create:
+            return None
         portfolio = Portfolio(
             initial_capital=settings.VIRTUAL_CAPITAL,
             current_capital=settings.VIRTUAL_CAPITAL,
@@ -41,8 +48,17 @@ async def get_portfolio(db: AsyncSession = Depends(get_db)):
         await db.refresh(portfolio)
 
     # positions
-    result = await db.execute(select(Position))
+    from math import isfinite
+    from app.data.market_stream import nse_stream
+    from app.engine.quote_safety import fresh
+    result = await db.execute(select(Position).where(Position.portfolio_id == portfolio.id))
     positions = list(result.scalars().all())
+    marks = {}
+    for p in positions:
+        tick = nse_stream.latest.get(p.symbol)
+        if get_data_mode() == 'live' and tick and isfinite(tick.price) and tick.price > 0 and fresh(tick.exchange_ts, 120):
+            marks[p.id] = tick.exchange_ts
+            p.current_price = tick.price
 
     # recompute market value & unrealized using position.cost_basis()
     total_mv = 0.0
@@ -94,6 +110,8 @@ async def get_portfolio(db: AsyncSession = Depends(get_db)):
                 "market_value": p.market_value,
                 "unrealized_pnl": p.unrealized_pnl,
                 "unrealized_pnl_percent": p.unrealized_pnl_percent,
+                "valuation_timestamp": marks.get(p.id),
+                "valuation_stale": p.id not in marks,
             }
             for p in positions
         ],

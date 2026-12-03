@@ -16,14 +16,14 @@ interface CandlestickChartProps {
 
 const CHART_COLORS = {
   dark: {
-    bg: '#0f172a', text: '#94a3b8', grid: '#1e293b', border: '#334155',
-    up: '#22c55e', down: '#ef4444', volUp: 'rgba(34,197,94,0.3)', volDown: 'rgba(239,68,68,0.3)',
-    markerBuy: '#22c55e', markerSell: '#ef4444', tickLine: '#3b82f6',
+    bg: '#1c1e1b', text: '#a0a698', grid: '#30332d', border: '#484c42',
+    up: '#79c7a3', down: '#f3949c', volUp: 'rgba(121,199,163,0.26)', volDown: 'rgba(243,148,156,0.26)',
+    markerBuy: '#79c7a3', markerSell: '#f3949c', tickLine: '#a7c9b6',
   },
   light: {
-    bg: '#ffffff', text: '#64748b', grid: '#f1f5f9', border: '#e2e8f0',
-    up: '#16a34a', down: '#dc2626', volUp: 'rgba(22,163,74,0.25)', volDown: 'rgba(220,38,38,0.25)',
-    markerBuy: '#16a34a', markerSell: '#dc2626', tickLine: '#2563eb',
+    bg: '#fdfdfb', text: '#60635a', grid: '#ecece7', border: '#c9c8c0',
+    up: '#166349', down: '#a72e3b', volUp: 'rgba(22,99,73,0.23)', volDown: 'rgba(167,46,59,0.23)',
+    markerBuy: '#166349', markerSell: '#a72e3b', tickLine: '#355749',
   },
 }
 

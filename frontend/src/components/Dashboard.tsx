@@ -3,17 +3,15 @@
 import { useEffect, useState, useCallback } from "react"
 import { usePortfolio } from "@/contexts/PortfolioContext"
 import AppShell from "@/components/AppShell"
-import CryptoOverview from "@/components/CryptoOverview"
-import Overview from "@/components/Overview"
+import TerminalOverview from "@/components/TerminalOverview"
+import TerminalStatus from "@/components/TerminalStatus"
 import Markets from "@/components/Markets"
 import AIIntelligence from "@/components/AIIntelligence"
-import Positions from "@/components/Positions"
-import TradesView from "@/components/TradesView"
+import TerminalPositions, { TerminalLedger } from "@/components/TerminalPositions"
 import ExperimentalPortfolios from "@/components/ExperimentalPortfolios"
 import Strategies from "@/components/Strategies"
 import Backtesting from "@/components/Backtesting"
 import Reports from "@/components/Reports"
-import SystemHealth from "@/components/SystemHealth"
 import SettingsView from "@/components/SettingsView"
 import Monitoring from "@/components/Monitoring"
 
@@ -42,6 +40,8 @@ export default function Dashboard() {
     lastCryptoScan: null,
   })
   const [market, setMarket] = useState<"nse" | "crypto">("nse")
+  useEffect(() => { if (localStorage.getItem('papertrade.market') === 'crypto') setMarket('crypto') }, [])
+  const selectMarket = (value: 'nse' | 'crypto') => { localStorage.setItem('papertrade.market',value);setMarket(value) }
   const [activeView, setActiveView] = useState<View>("overview")
 
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api"
@@ -107,23 +107,17 @@ export default function Dashboard() {
       onToggleCrypto={toggleCrypto}
       activeView={activeView}
       onNavigate={setActiveView}
+      market={market} onMarket={selectMarket}
     >
-      {activeView === "overview" && <>
-        <label className="flex items-center gap-3 mb-3">Overview market
-          <select className="input-field" value={market} onChange={e => setMarket(e.target.value === "crypto" ? "crypto" : "nse")}>
-            <option value="nse">NSE · INR</option><option value="crypto">Kraken spot · USD</option>
-          </select>
-        </label>
-        {market === "nse" ? <Overview eng={eng} /> : <CryptoOverview running={eng.cryptoRunning} enabled={eng.cryptoAuto} />}
-      </>}
-      {activeView === "markets" && <Markets />}
+      {activeView === "overview" && <TerminalOverview market={market} inspect={()=>setActiveView('health')} engine={market==='nse' ? !eng.nseAuto?'Disabled': !eng.marketOpen?'Waiting for session':eng.nseRunning?'Scanning':'Waiting for data' : !eng.cryptoAuto?'Disabled':eng.cryptoRunning?'Scanning':'Waiting for data'} />}
+      {activeView === "markets" && <Markets key={market} market={market} />}
       {activeView === "ai" && <AIIntelligence />}
-      {activeView === "positions" && <Positions />}
-      {activeView === "trades" && <TradesView />}
+      {activeView === "positions" && <TerminalPositions market={market} />}
+      {activeView === "trades" && <TerminalLedger market={market} />}
       {activeView === "strategies" && <><Strategies /><ExperimentalPortfolios /></>}
       {activeView === "backtesting" && <Backtesting />}
       {activeView === "reports" && <Reports />}
-      {activeView === "health" && <SystemHealth />}
+      {activeView === "health" && <TerminalStatus />}
       {activeView === "monitoring" && <Monitoring />}
       {activeView === "settings" && <SettingsView onUpdated={fetchStatus} />}
     </AppShell>

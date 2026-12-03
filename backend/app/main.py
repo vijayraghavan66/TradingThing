@@ -35,6 +35,7 @@ from app.core.market_calendar import market_status
 from app.data import upstox_client
 from app.data.upstox_provider import INSTRUMENT_KEY_TO_SYMBOL
 from app.models.base import init_db
+from app.api import performance, terminal_status
 
 logger = get_logger(__name__)
 
@@ -56,6 +57,8 @@ async def lifespan(app: FastAPI):
     risk_tasks = start_risk(scheduler)
     try:
         await start_shadow()
+        risk_tasks.extend((asyncio.create_task(performance.sample_valuations(), name='portfolio-valuations'),
+                           asyncio.create_task(terminal_status.sample_resources(), name='resource-sampler')))
         yield
     finally:
         for task in risk_tasks:
@@ -94,6 +97,8 @@ app.include_router(analytics_router, prefix="/api/analytics", tags=["Analytics"]
 app.include_router(crypto_router, prefix="/api/crypto", tags=["Crypto"])
 from app.api.intel import router as intel_router
 app.include_router(intel_router, prefix="/api/intel", tags=["Intelligence"])
+app.include_router(performance.router, prefix='/api/performance', tags=['Performance'])
+app.include_router(terminal_status.router, prefix='/api/system', tags=['System'])
 
 
 @app.get("/")
@@ -361,24 +366,11 @@ async def system_status():
     if not upstox_client._api_client:
         await upstox_client.initialize()
 
-    # CPU & memory
-    try:
-        proc = psutil.Process(os.getpid())
-        cpu_pct = proc.cpu_percent(interval=0.01)
-        mem_mb = proc.memory_info().rss / (1024 * 1024)
-    except Exception:
-        cpu_pct = None
-        mem_mb = None
-
-    # Ollama availability
-    ollama_available = False
-    try:
-        import requests
-        r = requests.get("http://127.0.0.1:11434/api/tags", timeout=5)
-        models = [m["name"] for m in r.json().get("models", [])]
-        ollama_available = len(models) > 0
-    except Exception:
-        ollama_available = False
+    # Shared off-loop sample; dashboard subscribers do not run probes themselves.
+    resources = terminal_status.readings[-1]['processes'] if terminal_status.readings else {}
+    cpu_pct = resources.get('Backend', {}).get('cpu_pct')
+    mem_mb = resources.get('Backend', {}).get('rss_mib')
+    ollama_available = resources.get('Ollama', {}).get('http_ok')
 
     # Kraken WS
     crypto_ws = {

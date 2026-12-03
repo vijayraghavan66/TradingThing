@@ -125,6 +125,7 @@ class MarketStream:
         self._next_id = 0
         self._max_queue = max_queue
         self.metrics = StreamMetrics()
+        self.latest: Dict[str, StreamTick] = {}
 
     # ---- provider API ------------------------------------------------------
 
@@ -166,6 +167,7 @@ class MarketStream:
             ingest_wall_ms=time.time() * 1000.0,
         )
 
+        self.latest[symbol] = tick
         tick_dict = tick.to_dict()
 
         # Debug: first 20 ticks

@@ -1,15 +1,12 @@
-# Paper Trading Web Application
+# PaperTrade
 
-A complete autonomous AI-powered paper trading system for Indian stock markets (NSE cash equities).
+A localhost-only paper trading terminal with independent NSE/INR and Kraken spot/USD books. It never submits real orders. Research models and experimental books do not trade in the operational portfolios.
 
-## ✓ FULLY FUNCTIONAL - All Tests Passing
+The Overview presents observed portfolio valuations, not a substitute instrument chart. Five-minute snapshots are retained for 90 days and are skipped when open holdings lack fresh exchange marks. Charts and CSV export do not reconstruct missing history. Today’s P&L is unavailable without an observed boundary baseline. See Markets for the live candle and rolling tick views.
 
-**Status**: Production-ready local deployment with verified core functionality.
+The System Health workspace shows process samples, provider freshness, scheduler state and operational versus experimental engine state. Resource observations are bounded to the latest 60 samples. Individual RSS numbers are not additive on unified memory hardware.
 
-**Test Results**:
-- Backend tests: 4/4 passed (strategies: EMA, RSI, MACD, backtest)
-- Frontend tests: 3/3 passed (API functions)
-- Integration tests: 10/10 passed (all API endpoints)
+Architecture: provider callbacks feed `app/data/market_stream.py` → shared latest marks and bounded subscribers → valuation, experimental runners, and SSE. Operational execution and isolated experiment execution own separate persistence paths. The frontend uses same-origin `/api` rewrites. See `RECOVERY_CHECKLIST.md` for test evidence and known gaps, including full fee verification and live NSE acceptance.
 
 ### Current Capabilities
 

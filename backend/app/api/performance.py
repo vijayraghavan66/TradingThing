@@ -1,0 +1,100 @@
+"""Bounded, observed operational portfolio marks. No historical reconstruction."""
+import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Literal
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import String, Integer, select, delete, text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.logging import get_logger
+from app.models.base import Base, AsyncSessionLocal, get_db
+from app.api.portfolio import get_portfolio
+from app.api.crypto import read_crypto_portfolio
+
+router = APIRouter()
+logger = get_logger(__name__)
+INTERVAL = 300
+RETENTION = 90 * 86400
+
+
+class Valuation(Base):
+    __tablename__ = 'portfolio_valuations'
+    market: Mapped[str] = mapped_column(String(6), primary_key=True)
+    bucket: Mapped[int] = mapped_column(Integer, primary_key=True)
+    portfolio_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    observed_at: Mapped[int] = mapped_column(Integer)
+    equity: Mapped[int] = mapped_column(Integer)
+    cash: Mapped[int] = mapped_column(Integer)
+    realized: Mapped[int] = mapped_column(Integer)
+    unrealized: Mapped[int] = mapped_column(Integer)
+    initial: Mapped[int] = mapped_column(Integer)
+
+
+def cents(value):
+    return int((Decimal(str(value)) * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+
+
+async def capture(market, now=None):
+    now = int(datetime.now(timezone.utc).timestamp()) if now is None else now
+    async with AsyncSessionLocal() as db:
+        data = await (get_portfolio(db, create=False) if market == 'nse' else read_crypto_portfolio(db, create=False))
+    if not data or any(p.get('valuation_stale', True) for p in data['positions']):
+        return False
+    p = data['portfolio']
+    equity, cash, initial, realized, unrealized = [cents(p[k]) for k in ('total_equity', 'cash_balance', 'initial_capital', 'realized_pnl', 'unrealized_pnl')]
+    holdings = sum(cents(row['market_value']) for row in data['positions'])
+    if equity != cash + holdings or equity - initial != realized + unrealized:
+        logger.warning('%s valuation skipped: accounting did not reconcile', market)
+        return False
+    async with AsyncSessionLocal() as db:
+        await db.execute(text('INSERT OR IGNORE INTO portfolio_valuations VALUES (:m,:b,:p,:t,:e,:c,:r,:u,:i)'),
+                         dict(m=market, b=now // INTERVAL, p=p['id'], t=now, e=equity, c=cash, r=realized, u=unrealized, i=initial))
+        await db.execute(delete(Valuation).where(Valuation.market == market, Valuation.observed_at < now - RETENTION))
+        await db.commit()
+    return True
+
+
+async def sample_valuations():
+    while True:
+        for market in ('nse', 'crypto'):
+            try:
+                await capture(market)
+            except Exception:
+                logger.exception('%s portfolio snapshot failed', market)
+        await asyncio.sleep(INTERVAL)
+
+
+@router.get('/{market}')
+async def performance(market: Literal['nse', 'crypto'], range: Literal['today', '24h', '7d', '30d', '90d', 'all'] = '7d', db=Depends(get_db)):
+    from zoneinfo import ZoneInfo
+    from app.models.portfolio import Portfolio
+    from app.models.crypto_portfolio import CryptoPortfolio
+    model = Portfolio if market == 'nse' else CryptoPortfolio
+    portfolio_id = await db.scalar(select(model.id).where(model.is_active.is_(True)).order_by(model.id.desc()).limit(1))
+    now = datetime.now(ZoneInfo('Asia/Kolkata') if market == 'nse' else timezone.utc)
+    day = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    cutoff = {'today': day, '24h': now.timestamp()-86400, '7d': now.timestamp()-7*86400,
+              '30d': now.timestamp()-30*86400, '90d': now.timestamp()-RETENTION, 'all': 0}[range]
+    query = select(Valuation).where(Valuation.market == market, Valuation.portfolio_id == portfolio_id)
+    rows = (await db.scalars(query.where(Valuation.observed_at >= cutoff).order_by(Valuation.bucket))).all()
+    # For long ranges keep the last observation in each display bucket; retain extrema for drawdown calculation.
+    stride = max(1, (len(rows) + 719) // 720)
+    peak = None
+    points = []
+    for i, row in enumerate(rows):
+        peak = max(peak if peak is not None else row.equity, row.equity)
+        if (i+1) % stride and i != len(rows)-1:
+            continue
+        points.append(dict(time=row.observed_at, equity=row.equity/100, realized=row.realized/100,
+                           unrealized=row.unrealized/100, net=(row.equity-row.initial)/100,
+                           return_pct=100*(row.equity-row.initial)/row.initial if row.initial else None,
+                           drawdown=100*(row.equity-peak)/peak if peak else None))
+    before = await db.scalar(query.where(Valuation.observed_at < day).order_by(Valuation.bucket.desc()).limit(1))
+    latest = await db.scalar(query.order_by(Valuation.bucket.desc()).limit(1))
+    # An old observation is not a day-open baseline. Do not estimate missing days.
+    daily = (latest.equity-before.equity)/100 if before and latest and latest.observed_at >= day and day-before.observed_at <= 2*INTERVAL else None
+    return dict(market=market, currency='INR' if market == 'nse' else 'USD', points=points, daily_pnl=daily,
+                latest_at=latest.observed_at if latest else None, initial_capital=latest.initial/100 if latest else None,
+                retention_days=90, sample_seconds=INTERVAL)
