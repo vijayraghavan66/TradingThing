@@ -74,6 +74,8 @@ app.include_router(strategies_router, prefix="/api/strategies", tags=["Strategie
 app.include_router(market_data_router, prefix="/api/market", tags=["Market Data"])
 app.include_router(analytics_router, prefix="/api/analytics", tags=["Analytics"])
 app.include_router(crypto_router, prefix="/api/crypto", tags=["Crypto"])
+from app.api.intel import router as intel_router
+app.include_router(intel_router, prefix="/api/intel", tags=["Intelligence"])
 
 
 @app.get("/")
