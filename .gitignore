@@ -90,4 +90,3 @@ portfolio.db*
 
 # Reports (may contain P&L data)
 reports/*.json
-tsconfig.tsbuildinfo
