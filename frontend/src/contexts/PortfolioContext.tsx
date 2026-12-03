@@ -50,7 +50,7 @@ export function PortfolioProvider({
   const refresh = async () => {
     setIsLoading(true)
     try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001/api'
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || '/api'
       const res = await fetch(`${apiUrl}/portfolio`)
       const data = await res.json()
       setPortfolio(data.portfolio)
@@ -65,7 +65,7 @@ export function PortfolioProvider({
 
   const reset = async () => {
     try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001/api'
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || '/api'
       const res = await fetch(`${apiUrl}/portfolio/reset`)
       const data = await res.json()
       setPortfolio({

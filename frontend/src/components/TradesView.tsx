@@ -14,7 +14,7 @@ interface Trade {
 export default function TradesView() {
   const [trades, setTrades] = useState<Trade[]>([])
   const [loading, setLoading] = useState(true)
-  const apiUrl = "http://localhost:8001/api"
+  const apiUrl = "/api"
 
   const fetchTrades = useCallback(async () => {
     try {

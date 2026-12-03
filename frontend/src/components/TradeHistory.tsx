@@ -20,7 +20,7 @@ export default function TradeHistory() {
   const [trades, setTrades] = useState<Trade[]>([])
   const [loading, setLoading] = useState(true)
 
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001/api'
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || '/api'
 
   const fetchTrades = async () => {
     try {

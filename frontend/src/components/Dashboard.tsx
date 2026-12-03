@@ -41,7 +41,7 @@ export default function Dashboard() {
   })
   const [activeView, setActiveView] = useState<View>("overview")
 
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001/api"
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api"
 
   const fetchStatus = useCallback(async () => {
     try {

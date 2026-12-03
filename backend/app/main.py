@@ -6,6 +6,7 @@ Uses TradingScheduler for persistent, calendar-aware autonomous operation.
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -101,169 +102,96 @@ async def system_events():
     })
 
 
-@app.get("/api/system/price-stream")
-async def price_stream(symbols: str = ""):
-    """SSE endpoint — fan-out from shared MarketStream, never blocks the event loop.
+_nse_wanted: dict = {}          # symbol -> refcount of active SSE subscribers
+_nse_poller_task = None
+_nse_last_price: dict = {}
 
-    Unlike the previous implementation this **never** drains a private queue or
-    starts a per-connection REST poller:
 
-    * Every SSE subscriber reads the same shared MarketStream / Kraken WS
-      bridge via asyncio.Queue (non-destructive for broadcast, or destructive
-      with single-producer where appropriate).
-    * NSE REST fallback is a **single module-level background task**
-      (rest_poller_task) started once.
-    * Cached prices are only emitted when they actually change (no 50 ms
-      heartbeat storms with duplicate values).
-    * provider_ts is captured when the provider callback fires.
-      ingest_ts is captured when the tick enters the SSE pipeline.
-    """
-    import time as _time_mono
-
-    symbol_list = [s.strip() for s in symbols.split(",") if s.strip()] if symbols else []
-    nse_syms = [s for s in symbol_list if s and s.endswith(".NS")]
-    crypto_syms = [s for s in symbol_list if s and "USD" in s]
-
-    # ── shared primitives ──────────────────────────────────────────────
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    # ── NSE REST poller (module-level, started only once) ──────────────
-    _nse_cache: dict = {}
-
-    async def _nse_rest_poller():
-        """Single shared poller — polls Upstox V3 REST every 1.5 s."""
-        from app.data import upstox_client as _uc
-        while True:
-            if nse_syms:
-                _ts = time.time()
-                try:
-                    quotes = await _uc.get_market_quotes(nse_syms)
+async def _nse_rest_poller() -> None:
+    """ONE shared Upstox REST fallback for all browsers. Rate-limited (>=2s),
+    only while NSE is open, only for symbols someone watches, and only when the
+    symbol has no fresh Upstox WS data. Emits an event only on a real price change."""
+    import time as _t
+    from app.data.market_stream import nse_stream
+    while True:
+        try:
+            syms = [s for s, n in _nse_wanted.items() if n > 0]
+            if syms and market_status().get("is_open"):
+                if not upstox_client.ws_connected:
+                    syms_to_poll = syms
+                else:
+                    syms_to_poll = [s for s in syms if time.time() - _nse_last_price.get(s + "#ws", 0) > 10]
+                if syms_to_poll:
+                    t0 = _t.monotonic()
+                    quotes = await upstox_client.get_market_quotes(syms_to_poll)
                     for sym, q in quotes.items():
                         ltp = q.get("last_price")
-                        if ltp is not None:
-                            exch_ts = q.get("exchange_timestamp")
-                            # Only emit changed prices
-                            prev = _nse_cache.get(sym, {})
-                            if prev.get("last_price") != float(ltp):
-                                _nse_cache[sym] = {
-                                    "symbol": sym,
-                                    "last_price": float(ltp),
-                                    "source": "upstox_rest",
-                                    "timestamp": exch_ts or datetime.now(tz_utc).isoformat(),
-                                    "provider_ts": _ts,
-                                    "ingest_ts": _ts,
-                                }
-                except Exception:
-                    pass
-            await asyncio.sleep(1.5)
+                        if ltp is None:
+                            continue
+                        ltp = float(ltp)
+                        if _nse_last_price.get(sym) == ltp:
+                            continue
+                        _nse_last_price[sym] = ltp
+                        await nse_stream.ingest(sym, ltp, source="upstox_rest_quote",
+                                                provider_ts=t0, exchange_ts=_exch_iso(q.get("exchange_timestamp")))
+        except Exception as exc:  # logged, never swallowed
+            logger.warning("NSE REST poller error: %s", exc)
+        await asyncio.sleep(2.0)
 
-    # Start the poller once per process lifetime
-    if not hasattr(price_stream, "_poller_task") or getattr(price_stream, "_poller_task", None) is None:
-        price_stream._poller_task = asyncio.ensure_future(_nse_rest_poller())  # type: ignore[attr-defined]
-        price_stream._nse_cache = _nse_cache  # type: ignore[attr-defined]
 
-    # Merge the module-level cache into our local view
-    _nse_cache = getattr(price_stream, "_nse_cache", _nse_cache)
+def _exch_iso(v):
+    if v is None:
+        return None
+    try:
+        n = float(v)
+        if n > 1e12:
+            n /= 1000.0
+        return datetime.fromtimestamp(n, tz_utc.utc).isoformat()
+    except (TypeError, ValueError):
+        return str(v)
 
-    # ── SSE stream ─────────────────────────────────────────────────────
 
-    async def _price_event_stream():
-        from app.data.kraken_provider import kraken_client
-        _last_crypto: dict = {}   # symbol → last dict (for dedup)
-        upstox_ws = upstox_client
+@app.get("/api/system/price-stream")
+async def price_stream(symbols: str = ""):
+    """SSE: each connection attaches its own bounded queue to the shared
+    MarketStreams (non-destructive fan-out). Event-driven: no polling sleep.
+    Heartbeats are separate events sent only after 15s of silence."""
+    global _nse_poller_task
+    from app.data.market_stream import nse_stream, crypto_stream
+    symbol_list = [s.strip() for s in symbols.split(",") if s.strip()]
+    nse_syms = [s for s in symbol_list if s.endswith(".NS")]
+    crypto_syms = [s for s in symbol_list if not s.endswith(".NS")]
 
+    if nse_syms and (_nse_poller_task is None or _nse_poller_task.done()):
+        _nse_poller_task = asyncio.create_task(_nse_rest_poller())
+
+    async def gen():
+        q: asyncio.Queue = asyncio.Queue(maxsize=256)
+        ids = []
+        if nse_syms or not symbol_list:
+            ids.append((nse_stream, nse_stream.attach(q, nse_syms or None)))
+        if crypto_syms or not symbol_list:
+            ids.append((crypto_stream, crypto_stream.attach(q, crypto_syms or None)))
+        for s in nse_syms:
+            _nse_wanted[s] = _nse_wanted.get(s, 0) + 1
         try:
             while True:
-                merged: dict = {}
-                changed = False
-
-                # 1) Kraken WS ticker (shared bridge queue — every subscriber
-                #    sees the same ticks)
-                for _ in range(20):
-                    try:
-                        tick = kraken_client._ws_queue.get_nowait()
-                        sym = tick.get("symbol")
-                        if sym and (not crypto_syms or sym in crypto_syms):
-                            prev = _last_crypto.get(sym, {})
-                            new_price = tick.get("last_price")
-                            if new_price is not None and prev.get("last_price") != new_price:
-                                changed = True
-                            provider_ts = tick.get("provider_ts", _time_mono.monotonic())
-                            merged[sym] = {
-                                "symbol": sym,
-                                "last_price": new_price,
-                                "bid": tick.get("bid"),
-                                "ask": tick.get("ask"),
-                                "volume": tick.get("volume_24h"),
-                                "source": tick.get("source", "kraken_ws"),
-                                "timestamp": tick.get("timestamp") or datetime.now(tz_utc).isoformat(),
-                                "provider_ts": provider_ts,
-                                "ingest_ts": _time_mono.monotonic(),
-                            }
-                            _last_crypto[sym] = tick
-                    except asyncio.QueueEmpty:
-                        break
-
-                # 2) Upstox WS bridge queue (non-destructive: don't drain
-                #    it if the market_stream fan-out already consumed)
-                if upstox_ws._ws_msg_queue is not None:
-                    for _ in range(20):
-                        try:
-                            msg = upstox_ws._ws_msg_queue.get_nowait()
-                            _type = msg.get("type", "") if isinstance(msg, dict) else ""
-                            if _type in ("ws_open", "ws_close", ""):
-                                continue
-                            ltp = msg.get("ltp") or msg.get("last_price") or msg.get("last_traded_price")
-                            if not ltp:
-                                continue
-                            ik = msg.get("instrument_key", "")
-                            sym = INSTRUMENT_KEY_TO_SYMBOL.get(ik)
-                            if sym is None:
-                                for _ik, _s in INSTRUMENT_KEY_TO_SYMBOL.items():
-                                    if _ik in str(ik):
-                                        sym = _s
-                                        break
-                            if sym and (not nse_syms or sym in nse_syms):
-                                _prev_price = merged.get(sym, {}).get("last_price")
-                                if _prev_price != float(ltp):
-                                    changed = True
-                                merged[sym] = {
-                                    "symbol": sym,
-                                    "last_price": float(ltp),
-                                    "source": "upstox_ws",
-                                    "timestamp": datetime.now(tz_utc).isoformat(),
-                                    "provider_ts": msg.get("provider_ts") or _time_mono.monotonic(),
-                                    "ingest_ts": _time_mono.monotonic(),
-                                }
-                        except asyncio.QueueEmpty:
-                            break
-
-                # 3) NSE REST prices from shared cache (only changed values)
-                for sym, cached in list(_nse_cache.items()):
-                    if sym not in merged:
-                        _prev = merged.get(sym, {}).get("last_price")
-                        if _prev is None or _prev != cached.get("last_price"):
-                            changed = True
-                        merged[sym] = dict(cached)
-
-                # Emit only when at least one price actually changed
-                if merged and changed:
-                    yield f"data: {json.dumps(merged)}\n\n"
-                else:
-                    yield f"data: {json.dumps({'heartbeat': True})}\n\n"
-
-                await asyncio.sleep(0.05)
+                try:
+                    tick = await asyncio.wait_for(q.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    yield f"event: heartbeat\ndata: {json.dumps({'heartbeat': True, 'wall_ms': time.time()*1000})}\n\n"
+                    continue
+                tick = dict(tick)
+                tick["send_wall_ms"] = time.time() * 1000.0
+                yield f"data: {json.dumps({tick['symbol']: tick})}\n\n"
         finally:
-            pass  # poller is module-level — keep running
+            for stream, sid in ids:
+                stream.detach(sid)
+            for s in nse_syms:
+                _nse_wanted[s] = max(0, _nse_wanted.get(s, 1) - 1)
 
-    return StreamingResponse(_price_event_stream(), media_type="text/event-stream", headers={
-        "Cache-Control": "no-cache",
-        "X-Accel-Buffering": "no",
-        "Connection": "keep-alive",
-    })
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"})
 
 
 @app.get("/api/market/status")

@@ -21,7 +21,7 @@ export default function SettingsPanel() {
   const [showToken, setShowToken] = useState(false)
   const [mode, setMode] = useState('live')
 
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001/api'
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || '/api'
 
   const fetchStatus = async () => {
     try {

@@ -12,7 +12,7 @@ export default function Backtesting() {
   const [result, setResult] = useState<any>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
-  const apiUrl = "http://localhost:8001/api"
+  const apiUrl = "/api"
 
   const runBacktest = async () => {
     setLoading(true); setError(""); setResult(null)

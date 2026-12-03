@@ -80,6 +80,7 @@ class KrakenProvider:
 
         # Per-symbol freshness (monotonic timestamp of last WS tick by internal symbol)
         self._symbol_last_tick: Dict[str, float] = {}
+        self._last_key: Dict[str, tuple] = {}
 
     # ------------------------------------------------------------------
     # REST — market quotes
@@ -423,17 +424,20 @@ class KrakenProvider:
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                             "source": "kraken_ws",
                         }
+                        key = (tick["bid"], tick["ask"], tick["last_price"])
+                        if self._last_key.get(sym) == key:
+                            continue  # unchanged quote — not a new market event
+                        self._last_key[sym] = key
+                        tick["exchange_ts"] = d.get("timestamp") or msg.get("timestamp")
                         self._quotes[sym] = tick
                         self._symbol_last_tick[sym] = time.monotonic()
-                        # Push to queue for consumers (SSE, traders, etc.)
-                        try:
-                            self._ws_queue.put_nowait(tick)
-                        except asyncio.QueueFull:
-                            try:
-                                self._ws_queue.get_nowait()
-                                self._ws_queue.put_nowait(tick)
-                            except (asyncio.QueueEmpty, asyncio.QueueFull):
-                                pass
+                        from app.data.market_stream import crypto_stream
+                        await crypto_stream.ingest(
+                            sym, tick["last_price"], source="kraken_ws",
+                            bid=bid, ask=ask, volume=tick["volume_24h"],
+                            provider_ts=provider_ts,
+                            exchange_ts=tick["exchange_ts"] or tick["timestamp"],
+                        )
 
         # Reconnect on close (exponential backoff, indefinite retry)
         self._ws_connected = False

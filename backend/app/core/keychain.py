@@ -19,9 +19,7 @@ def _sanitize_for_log(value: Optional[str]) -> str:
     """Return a safe representation of a token for logging."""
     if not value:
         return "<not set>"
-    if len(value) <= 8:
-        return "*" * len(value)
-    return value[:4] + "…" + value[-4:]
+    return "<set>"
 
 
 def set_analytics_token(token: str) -> bool:

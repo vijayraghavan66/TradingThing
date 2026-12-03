@@ -1,5 +1,6 @@
 "use client"
 
+import { applyTick, bucketStart, normalizeTime, type Candle } from '@/lib/candles'
 import { useEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { createChart, ColorType, IChartApi, ISeriesApi, Time, LineStyle } from 'lightweight-charts'
 import { getHistoricalData } from '@/lib/api'
@@ -58,11 +59,13 @@ export default function CandlestickChart({
   const chartRef = useRef<IChartApi | null>(null)
   const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null)
-  const markerSeriesRef = useRef<ISeriesApi<'Line'> | null>(null)
+  const markerSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null)
   const tickLineSeriesRef = useRef<ISeriesApi<'Line'> | null>(null)
   const tickQueueRef = useRef<PendingTick | null>(null)
   const rafIdRef = useRef<number | null>(null)
   const animIdRef = useRef<number | null>(null)
+  const lastCandleRef = useRef<Candle | null>(null)
+  const liveBufferRef = useRef<any[]>([])
   const esRef = useRef<EventSource | null>(null)
   const [loading, setLoading] = useState(true)
   const [dataSource, setDataSource] = useState('')
@@ -89,18 +92,16 @@ export default function CandlestickChart({
     [resolvedTheme]
   )
 
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001/api'
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || '/api'
 
   const dedupeCandles = useCallback((data: any[]) => {
     const seen = new Set<number>()
     return data.filter((d: any) => {
-      const t = Math.floor(new Date(d.timestamp).getTime() / 1000)
-      if (seen.has(t)) return false
+      const t = normalizeTime(d.timestamp)
+      if (t === null || !isFinite(d.close) || seen.has(t)) return false
       seen.add(t)
       return true
-    }).sort((a: any, b: any) =>
-      new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-    )
+    }).sort((a: any, b: any) => (normalizeTime(a.timestamp) as number) - (normalizeTime(b.timestamp) as number))
   }, [])
 
   const sourceLabel = useMemo(() => {
@@ -114,43 +115,7 @@ export default function CandlestickChart({
   const currency = isCrypto ? '$' : '\u20B9'
 
   // ---- helper: normalise a provider timestamp to a UTC Unix second ----
-  const normaliseTime = useCallback((ts: string | number | undefined): number | null => {
-    if (ts === undefined || ts === null) return null
-    if (typeof ts === 'number') {
-      // If it looks like milliseconds (> 1e12) convert to seconds
-      return ts > 1e12 ? Math.floor(ts / 1000) : Math.floor(ts)
-    }
-    // ISO string
-    const d = new Date(ts)
-    if (!isNaN(d.getTime())) return Math.floor(d.getTime() / 1000)
-    // numeric string
-    const n = Number(ts)
-    if (!isNaN(n)) return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n)
-    return null
-  }, [])
-
-  // ---- helper: compute the correct timeframe-aligned bucket boundary ----
-  const bucketTime = useCallback((unixSec: number, tf: string, lastCandleTime: number): number => {
-    if (tf === '1d' || tf === '1wk') {
-      const d = new Date(unixSec * 1000)
-      return Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) / 1000)
-    }
-    // Intraday: align to the interval boundary from midnight UTC
-    const intervalSec = (() => {
-      const m = /(\d+)(\w+)/.exec(tf)
-      if (!m) return 3600
-      const n = parseInt(m[1], 10); const u = m[2]
-      switch (u) { case 'm': return n * 60; case 'h': return n * 3600; default: return 3600 }
-    })()
-    const dayStart = Math.floor(new Date(unixSec * 1000).setUTCHours(0, 0, 0, 0) / 1000)
-    const offset = (unixSec - dayStart) % intervalSec
-    const aligned = unixSec - offset
-    // If aligned < lastCandleTime and the gap exceeds intervalSec, it's a new candle
-    if (aligned <= lastCandleTime && (unixSec - lastCandleTime) >= intervalSec) {
-      return aligned + intervalSec
-    }
-    return aligned
-  }, [])
+  const normaliseTime = useCallback((ts: unknown): number | null => normalizeTime(ts), [])
 
   // rAF-tick flusher — aggregates ticks, updates once per frame
   const flushTick = useCallback(() => {
@@ -169,9 +134,8 @@ export default function CandlestickChart({
 
     // Latency: browser receipt to render
     const now = performance.now()
-    if (tick.provider_ts && tick.ingest_ts) {
-      setIngestLatencyMs(Number(((tick.ingest_ts - tick.provider_ts) * 1000).toFixed(2)))
-    }
+    const sw = (tick as any).send_wall_ms
+    if (sw) setIngestLatencyMs(Number((Date.now() - sw).toFixed(1))) // backend send -> browser receipt (same wall clock, localhost)
 
     // TPS tracking
     const times = tickTimesRef.current
@@ -204,74 +168,22 @@ export default function CandlestickChart({
       animIdRef.current = requestAnimationFrame(animatePriceLine)
     }
 
-    // ---- Tick-by-tick line (uses UTC Unix time from normalised timestamp) ----
+    // ---- Tick-by-tick line: one point per exchange second (LW Charts time is integer seconds) ----
     const tickLineSeries = tickLineSeriesRef.current
-    if (tickLineSeries && showTickLine && normTs !== null) {
-      tickLineSeries.update({ time: normTs as Time, value: price })
+    if (tickLineSeries && normTs !== null) {
+      tickLineSeries.update({ time: Math.floor(normTs) as Time, value: price })
     }
 
-    // ---- Candle update (snap OHLC, animate close) ----
-    const sd = candleSeriesRef.current.data() as any[]
-    if (!sd || sd.length === 0) return
-
-    const last = sd[sd.length - 1]
-    const lastSec: number = typeof last?.time === 'number' ? last.time : 0
-    const tickSec: number = normTs ?? Math.floor(Date.now() / 1000)
-
-    // Determine current candle boundary based on timeframe
-    const candleUnix = bucketTime(tickSec, chartInterval, lastSec)
-
-    const isNewCandle = (() => {
-      if (candleUnix > lastSec) return true
-      if (candleUnix === lastSec) return false
-      // candleUnix < lastSec: the aligned bucket is behind the last candle.
-      // Only treat as new if the gap since the last real tick exceeds the interval.
-      const gap = tickSec - lastSec
-      const intervalSec = (() => {
-        if (chartInterval === '1d') return 86400
-        if (chartInterval === '1wk') return 604800
-        const m = /(\d+)(\w+)/.exec(chartInterval)
-        if (!m) return 3600
-        const n = parseInt(m[1], 10); const u = m[2]
-        switch (u) { case 'm': return n * 60; case 'h': return n * 3600; default: return 3600 }
-      })()
-      return gap >= intervalSec
-    })()
-
-    if (isNewCandle) {
-      // New candle — open at previous close; historical fetch may replace later
-      const prevClose = (last.close as number) || price
-      const newCandle: any = {
-        time: candleUnix as Time, open: prevClose, high: price, low: price, close: price,
-      }
-      candleSeriesRef.current.update(newCandle)
-    } else {
-      // Update existing candle in place — animate close only
-      // Cancel previous close animation so they don't stack
-      if (animIdRef.current !== null) { cancelAnimationFrame(animIdRef.current); animIdRef.current = null }
-      const startClose = (last.close as number) || price
-      const dur = 180
-      const sT = performance.now()
-      const animClose = () => {
-        const e = Math.min((performance.now() - sT) / dur, 1.0)
-        const eased = 1 - Math.pow(1 - e, 3)
-        const interpClose = startClose + (price - startClose) * eased
-        candleSeriesRef.current?.update({
-          time: last.time,
-          open: last.open as number,
-          high: Math.max(last.high as number, price),
-          low: Math.min(last.low as number, price),
-          close: interpClose,
-        })
-        if (e < 1.0) {
-          animIdRef.current = requestAnimationFrame(animClose)
-        } else {
-          animIdRef.current = null
-        }
-      }
-      animIdRef.current = requestAnimationFrame(animClose)
-    }
-  }, [showTickLine, chartInterval, normaliseTime, bucketTime])
+    // ---- Authoritative candle update: exchange time -> timeframe bucket (see lib/candles) ----
+    const series = candleSeriesRef.current
+    const lastC = lastCandleRef.current
+    const evSec = normTs ?? Math.floor(Date.now() / 1000)
+    const next = applyTick(lastC, price, evSec, chartInterval, isCrypto)
+    if (!next) return
+    lastCandleRef.current = next
+    // Authoritative values are committed immediately; only the price LINE is visually tweened above.
+    series.update(next as any)
+  }, [chartInterval, isCrypto, normaliseTime])
 
   const enqueueTick = useCallback((tick: PendingTick) => {
     tickQueueRef.current = tick
@@ -288,6 +200,7 @@ export default function CandlestickChart({
     // Reset tick state when chart rebuilds
     setTickCount(0); setTps(0); setIngestLatencyMs(null)
     tickTimesRef.current = []
+    lastCandleRef.current = null
 
     const w = chartContainerRef.current.clientWidth
     const chart = createChart(chartContainerRef.current, {
@@ -317,8 +230,7 @@ export default function CandlestickChart({
     volumeSeriesRef.current = volumeSeries
     chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } })
 
-    const mSeries = chart.addLineSeries({ color: 'transparent', lastValueVisible: false, priceLineVisible: false })
-    mSeries.setMarkers([])
+    const mSeries = candleSeries
     markerSeriesRef.current = mSeries
 
     // ---- Tick-by-tick line series (hidden by default, toggleable) ----
@@ -349,12 +261,18 @@ export default function CandlestickChart({
         setDataSource(data.source || 'unknown')
         if (data.data?.length) {
           const unique = dedupeCandles(data.data)
-          candleSeries.setData(unique.map((d: any) => ({
-            time: Math.floor(new Date(d.timestamp).getTime() / 1000) as Time,
+          const hist: Candle[] = unique.map((d: any) => ({
+            time: bucketStart(normalizeTime(d.timestamp) as number, chartInterval, isCrypto),
             open: d.open, high: d.high, low: d.low, close: d.close,
-          })))
+          }))
+          // merge any live candle already built (historical response must never overwrite newer live data)
+          const live = lastCandleRef.current
+          const merged = hist.filter(c => !live || c.time < live.time)
+          if (live) merged.push(live)
+          candleSeries.setData(merged as any)
+          lastCandleRef.current = merged[merged.length - 1]
           volumeSeries.setData(unique.map((d: any) => ({
-            time: Math.floor(new Date(d.timestamp).getTime() / 1000) as Time,
+            time: bucketStart(normalizeTime(d.timestamp) as number, chartInterval, isCrypto) as Time,
             value: d.volume,
             color: d.close >= d.open ? colors.volUp : colors.volDown,
           })))
@@ -368,14 +286,14 @@ export default function CandlestickChart({
           const st = Array.isArray(trades) ? trades.filter((t: any) => t.symbol === symbol) : []
           if (st.length) {
             mSeries.setMarkers(st.map((t: any) => ({
-              time: Math.floor(new Date(t.filled_at || t.timestamp).getTime() / 1000) as Time,
+              time: bucketStart(normalizeTime(t.filled_at || t.timestamp) as number, chartInterval, isCrypto) as Time,
               position: (t.side === 'buy' ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
               color: t.side === 'buy' ? colors.markerBuy : colors.markerSell,
               shape: (t.side === 'buy' ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
               text: `${t.side?.toUpperCase() || ''} ${t.quantity || ''}`, size: 2,
             })))
           }
-        } catch (_) {}
+        } catch (err) { console.error('trade marker load failed', err) }
       } catch (e: any) { setError(e.message || 'Failed') }
       finally { setLoading(false) }
     }
@@ -431,8 +349,8 @@ export default function CandlestickChart({
           if (data.heartbeat) return
           const tick = data[symbol]
           if (!tick?.last_price) return
-          enqueueTick({ price: tick.last_price, timestamp: tick.timestamp, source: tick.source })
-        } catch (_) {}
+          enqueueTick({ price: tick.last_price, timestamp: tick.timestamp, source: tick.source, provider_ts: tick.provider_ts, ingest_ts: tick.ingest_ts, send_wall_ms: tick.send_wall_ms } as any)
+        } catch (err) { console.error('price-stream message error', err) }
       }
       es.onerror = () => {
         es.close(); esRef.current = null

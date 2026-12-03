@@ -9,7 +9,7 @@ import { FileText, Download } from "lucide-react"
 export default function Reports() {
   const [report, setReport] = useState<any>(null)
   const [loading, setLoading] = useState(true)
-  const apiUrl = "http://localhost:8001/api"
+  const apiUrl = "/api"
 
   const fetchLatest = useCallback(async () => {
     try {

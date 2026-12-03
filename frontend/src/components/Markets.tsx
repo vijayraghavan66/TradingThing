@@ -13,10 +13,14 @@ import { clsx } from "clsx"
 
 const WATCHLIST = ["RELIANCE.NS","TATASTEEL.NS","INFY.NS","HDFCBANK.NS","ICICIBANK.NS","SBIN.NS","BHARTIARTL.NS","ITC.NS","TCS.NS","WIPRO.NS","AXISBANK.NS", "KOTAKBANK.NS","LT.NS","HCLTECH.NS","SUNPHARMA.NS","MARUTI.NS","TITAN.NS","ASIANPAINT.NS","NESTLEIND.NS"]
 
+const CRYPTO = ["BTC/USD","ETH/USD","SOL/USD","DOGE/USD","ADA/USD","DOT/USD","LINK/USD","XRP/USD","LTC/USD"]
+
 export default function Markets() {
+  const [mkt, setMkt] = useState<"nse" | "crypto">("nse")
   const [prices, setPrices] = useState<Record<string, number | null>>({})
   const [source, setSource] = useState("")
   const [selected, setSelected] = useState("RELIANCE.NS")
+  const [cq, setCq] = useState<Record<string, number | null>>({})
   const [search, setSearch] = useState("")
   const [loading, setLoading] = useState(true)
 
@@ -28,9 +32,21 @@ export default function Markets() {
     } catch (_) {} finally { setLoading(false) }
   }, [])
 
+  useEffect(() => {
+    if (mkt !== "crypto") return
+    const run = async () => {
+      try {
+        const r = await fetch("/api/crypto/prices"); const d = await r.json()
+        setCq(Object.fromEntries(Object.entries(d.quotes || {}).map(([k, v]: any) => [k, v.last_price ?? null])))
+      } catch (e) { console.error("crypto prices failed", e) }
+    }
+    run(); const i = setInterval(run, 5000); return () => clearInterval(i)
+  }, [mkt])
+
   useEffect(() => { fetchAll(); const i = setInterval(fetchAll, 30000); return () => clearInterval(i) }, [fetchAll])
 
-  const filtered = WATCHLIST.filter(s => !search || s.toLowerCase().includes(search.toLowerCase()))
+  const list = mkt === "nse" ? WATCHLIST : CRYPTO
+  const filtered = list.filter(s => !search || s.toLowerCase().includes(search.toLowerCase()))
 
   return (
     <div className="space-y-4">
@@ -43,6 +59,13 @@ export default function Markets() {
           </div>
         </CardHeader>
         <CardContent>
+          <div className="flex gap-1 mb-2" role="tablist" aria-label="Market">
+            {(["nse","crypto"] as const).map(m => (
+              <button key={m} role="tab" aria-selected={mkt===m}
+                onClick={() => { setMkt(m); setSelected(m==="nse" ? "RELIANCE.NS" : "BTC/USD") }}
+                className={clsx("btn btn-sm", mkt===m ? "btn-primary" : "btn-secondary")}>{m==="nse" ? "NSE Equities" : "Crypto (Kraken)"}</button>
+            ))}
+          </div>
           <div className="flex gap-2 mb-3">
             <div className="relative flex-1">
               <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-3)]" />
@@ -73,10 +96,10 @@ export default function Markets() {
                   >
                     <td className="font-medium">{sym.replace(".NS","")}</td>
                     <td className="text-right tabular-nums font-mono">
-                      {prices[sym] != null ? `₹${prices[sym]!.toFixed(2)}` : "—"}
+                      {mkt === "crypto" ? (cq[sym] != null ? `$${cq[sym]!.toLocaleString(undefined,{maximumFractionDigits:6})}` : "—") : (prices[sym] != null ? `₹${prices[sym]!.toFixed(2)}` : "—")}
                     </td>
                     <td className="text-right hidden sm:table-cell">
-                      {prices[sym] != null ? <span className="text-xs text-[var(--accent)]">upstox</span> : <span className="text-xs text-[var(--text-3)]">N/A</span>}
+                      {(mkt === "crypto" ? cq[sym] != null : prices[sym] != null) ? <span className="text-xs text-[var(--accent)]">{mkt === "crypto" ? "kraken" : "upstox"}</span> : <span className="text-xs text-[var(--text-3)]">N/A</span>}
                     </td>
                   </tr>
                 ))}
@@ -91,7 +114,7 @@ export default function Markets() {
           <h2 className="text-sm font-semibold">{selected.replace(".NS","")} Chart</h2>
         </CardHeader>
         <CardContent>
-          <CandlestickChart symbol={selected} period="1mo" interval="1d" />
+          <CandlestickChart key={selected} symbol={selected} period="1mo" interval="1d" />
         </CardContent>
       </Card>
     </div>

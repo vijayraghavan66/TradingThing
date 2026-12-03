@@ -8,7 +8,7 @@ import { Activity, Server, Globe, Cpu } from "lucide-react"
 export default function SystemHealth() {
   const [health, setHealth] = useState<any>(null)
   const [loading, setLoading] = useState(true)
-  const apiUrl = "http://localhost:8001/api"
+  const apiUrl = "/api"
 
   const fetchHealth = useCallback(async () => {
     try {

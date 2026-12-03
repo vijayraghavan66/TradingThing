@@ -124,13 +124,24 @@ async def get_historical_data(
     end_date = datetime.now(timezone.utc)
     start_date = end_date - timedelta(days=days)
 
-    interval_map = {"1d": "days", "1wk": "weeks", "1mo": "months", "1h": "minutes", "5m": "minutes"}
-    upstox_interval = interval_map.get(interval, "days")
-
-    df = await get_historical_data_auto(symbol, start_date, end_date, upstox_interval)
-
-    if df.empty:
-        raise HTTPException(status_code=404, detail=f"No data for {symbol}")
+    if "/" in symbol:  # crypto pair -> Kraken public OHLC
+        from app.data.kraken_provider import kraken_client, KRAKEN_SYMBOLS
+        kmap = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440, "1wk": 10080}
+        if symbol not in KRAKEN_SYMBOLS or interval not in kmap:
+            raise HTTPException(status_code=400, detail=f"Unsupported crypto symbol/interval: {symbol} {interval}")
+        df = await kraken_client.get_historical(symbol, start_date, end_date, kmap[interval])
+        if df.empty:
+            raise HTTPException(status_code=404, detail=f"No data for {symbol}")
+        df = df.set_index("timestamp")
+        df.attrs["source"] = "kraken"
+    else:
+        imap = {"1m": "1minutes", "5m": "5minutes", "15m": "15minutes", "1h": "1hours",
+                "1d": "1days", "1wk": "1weeks", "1mo": "1months"}
+        if interval not in imap:
+            raise HTTPException(status_code=400, detail=f"Unsupported interval: {interval}")
+        df = await get_historical_data_auto(symbol, start_date, end_date, imap[interval])
+        if df.empty:
+            raise HTTPException(status_code=404, detail=f"No data for {symbol}")
 
     records = []
     for idx, row in df.iterrows():
@@ -140,7 +151,7 @@ async def get_historical_data(
             "high": float(row["high"]),
             "low": float(row["low"]),
             "close": float(row["close"]),
-            "volume": int(row.get("volume", 0)),
+            "volume": float(row.get("volume", 0)),
         })
 
     # Determine source label

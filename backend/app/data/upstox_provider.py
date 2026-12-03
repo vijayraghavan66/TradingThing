@@ -128,7 +128,7 @@ class UpstoxClient:
         self._mq_api = MarketQuoteV3Api(self._api_client)
         self._hist_api = HistoryV3Api(self._api_client)
 
-        token_preview = f"{self.token[:4]}…{self.token[-4:]}" if len(self.token) >= 8 else "***"
+        token_preview = "configured"
         logger.info("Upstox V3 client initialized (token %s)", token_preview)
         return True
 
@@ -230,7 +230,7 @@ class UpstoxClient:
         try:
             from upstox_client import MarketQuoteV3Api
             mq = MarketQuoteV3Api(self._api_client)
-            response = mq.get_full_market_quote_v3(instrument_key=key_str)
+            response = await asyncio.to_thread(mq.get_full_market_quote_v3, instrument_key=key_str)
             data = response.to_dict() if hasattr(response, "to_dict") else response
 
             if data.get("status") == "success":
@@ -311,7 +311,7 @@ class UpstoxClient:
             step = 1
 
         # Intraday candles use a different URL prefix
-        prefix = "intraday" if unit in ("minutes", "hours") else ""
+        prefix = ""  # dated historical endpoint supports minutes/hours/days/weeks/months
         if prefix:
             # /v3/historical-candle/intraday/{key}/minutes/5/{to_date}/{from_date}
             url = f"{UPSTOX_V3_BASE}/v3/historical-candle/intraday/{instrument_key}/{unit}/{step}/{to_str}/{from_str}"
@@ -465,18 +465,18 @@ class UpstoxClient:
                             sym = _s
                             break
                 if sym:
-                    try:
+                    loop_ = self._ws_loop
+                    if loop_ is not None and loop_.is_running():
                         from app.data.market_stream import nse_stream as _ns
-                        import asyncio as _aio
-                        _loop = _aio.get_event_loop()
-                        if _loop.is_running():
-                            _loop.call_soon_threadsafe(
-                                lambda _s_=sym, _p_=float(ltp_val), _ts_=provider_ts: _loop.create_task(
-                                    _ns.ingest(_s_, _p_, source="upstox_ws", provider_ts=_ts_)
-                                )
-                            )
-                    except Exception:
-                        pass
+                        import time as _tm
+                        try:
+                            from app import main as _m
+                            _m._nse_last_price[sym + "#ws"] = _tm.time()
+                        except Exception as exc:
+                            logger.debug("ws freshness mark skipped: %s", exc)
+                        asyncio.run_coroutine_threadsafe(
+                            _ns.ingest(sym, float(ltp_val), source="upstox_ws",
+                                       provider_ts=_tm.monotonic()), loop_)
 
         def on_error(error):
             err_str = str(error)

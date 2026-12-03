@@ -57,6 +57,7 @@ class StreamTick:
     exchange_ts: Optional[str] = None   # original exchange timestamp
     provider_ts: float = 0.0            # time.monotonic() when provider received/created tick
     ingest_ts: float = 0.0              # time.monotonic() when MarketStream.ingest() was called
+    ingest_wall_ms: float = 0.0         # time.time()*1000 at ingest (comparable with browser Date.now())
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -69,6 +70,7 @@ class StreamTick:
             "timestamp": self.exchange_ts or datetime.now(timezone.utc).isoformat(),
             "provider_ts": self.provider_ts,
             "ingest_ts": self.ingest_ts,
+            "ingest_wall_ms": self.ingest_wall_ms,
         }
 
 
@@ -160,6 +162,7 @@ class MarketStream:
             exchange_ts=exchange_ts,
             provider_ts=provider_ts,
             ingest_ts=ingest_ts,
+            ingest_wall_ms=time.time() * 1000.0,
         )
 
         tick_dict = tick.to_dict()
@@ -221,6 +224,19 @@ class MarketStream:
             pass
         finally:
             self._unsubscribe(sub_id)
+
+    def attach(self, queue: "asyncio.Queue", symbols: Optional[List[str]] = None) -> int:
+        """Register an externally-owned queue as a (non-destructive) subscriber."""
+        sub_id = self._next_id
+        self._next_id += 1
+        self._subscribers[sub_id] = queue
+        if symbols:
+            self._sub_symbols[sub_id] = set(symbols)
+        self.metrics.subscribers = len(self._subscribers)
+        return sub_id
+
+    def detach(self, sub_id: int) -> None:
+        self._unsubscribe(sub_id)
 
     def _unsubscribe(self, sub_id: int) -> None:
         self._subscribers.pop(sub_id, None)

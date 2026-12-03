@@ -210,8 +210,8 @@ export default function AppShell({
             variant="danger"
             size="sm"
             onClick={async () => {
-              if (eng.nseAuto) await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001/api"}/auto-trader/toggle`, { method: "POST" })
-              if (eng.cryptoAuto) await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001/api"}/crypto/auto-trader/toggle`, { method: "POST" })
+              if (eng.nseAuto) await fetch(`${process.env.NEXT_PUBLIC_API_URL || "/api"}/auto-trader/toggle`, { method: "POST" })
+              if (eng.cryptoAuto) await fetch(`${process.env.NEXT_PUBLIC_API_URL || "/api"}/crypto/auto-trader/toggle`, { method: "POST" })
               setTimeout(() => window.location.reload(), 500)
             }}
             title="Emergency Stop — disable all autonomous trading"

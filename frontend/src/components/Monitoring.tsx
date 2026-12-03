@@ -58,7 +58,7 @@ export default function Monitoring() {
   const [logFilter, setLogFilter] = useState("")
   const [catFilter, setCatFilter] = useState("")
   const logsEndRef = useRef<HTMLDivElement>(null)
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8001/api"
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api"
 
   // Fetch full system status on interval
   const fetchStatus = useCallback(async () => {
