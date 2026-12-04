@@ -54,11 +54,14 @@ async def lifespan(app: FastAPI):
     await scheduler.start()
     from app.api.intel import start_shadow, stop_shadow
     from app.engine.continuous_risk import start_risk
+    from app.intel import learning
     risk_tasks = start_risk(scheduler)
     try:
         await start_shadow()
         risk_tasks.extend((asyncio.create_task(performance.sample_valuations(), name='portfolio-valuations'),
-                           asyncio.create_task(terminal_status.sample_resources(), name='resource-sampler')))
+                           asyncio.create_task(terminal_status.sample_resources(), name='resource-sampler'),
+                           asyncio.create_task(learning.collect(), name='learning-collector'),
+                           asyncio.create_task(learning.schedule(), name='learning-scheduler')))
         yield
     finally:
         for task in risk_tasks:
@@ -372,7 +375,7 @@ async def system_status():
     crypto_ws = {
         "connected": kraken_client.ws_connected,
         "message_count": kraken_client.ws_message_count,
-        "stale": kraken_client.is_stale(),
+        "stale": kraken_client.ws_stale,
     }
 
     # AI model info

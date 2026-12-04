@@ -420,7 +420,7 @@ class CryptoAutoTrader:
             "watched_symbols": CRYPTO_SCAN_SYMBOLS,
             "ws_connected": kraken_client.ws_connected,
             "ws_message_count": kraken_client.ws_message_count,
-            "stale": kraken_client.is_stale(),
+            "stale": kraken_client.ws_stale,
             "current_signals_count": sum(len(v) for v in self.current_signals.values()),
             "current_signals": latest_signals,
             "ai_decisions": latest_ai_decisions,

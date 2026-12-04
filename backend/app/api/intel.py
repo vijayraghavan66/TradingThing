@@ -23,6 +23,12 @@ def book():
 @router.get("/profiles")
 async def profiles(): return {"profiles": PROFILES, "round_trip_cost": {"crypto": round_trip_cost("crypto"), "nse": round_trip_cost("nse")}}
 
+@router.get('/learning')
+async def learning_status():
+    from app.intel.learning import state
+    return await asyncio.to_thread(state)
+
+
 @router.get("/models")
 async def models():
     return {"models": [

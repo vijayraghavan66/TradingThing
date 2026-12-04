@@ -4,6 +4,7 @@ from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 import shutil
+import sqlite3
 import subprocess
 import time
 
@@ -110,7 +111,20 @@ async def terminal_status():
     monitors = {t.get_name() for t in asyncio.all_tasks()}
     components['Risk worker'] = dict(state='Running' if {'nse-operational-risk','crypto-operational-risk','operational-entry-protection'} <= monitors else 'Degraded',detail='Monitors configured stops and targets and persistent daily-loss and drawdown limits. Zero stop/target means not configured.',metrics={f'{m} {k} (%)':getattr(settings,f'{m}_{k}_PERCENT') for m in ('NSE','CRYPTO') for k in ('STOP_LOSS','TAKE_PROFIT')})
     components['Scheduler'] = dict(state=s['scheduler_state'],detail=s.get('state_reason') or 'Local session scheduler.',last=s['last_health_check'],metrics={'Uptime (s)':s['uptime_seconds'],'Keep awake':s['keep_awake'],'Consecutive failures':s['consecutive_failures']})
-    components['ML models'] = dict(state='Research only',detail='LightGBM, CatBoost and Kronos are not deployed for operational execution. Ollama availability only reflects its HTTP endpoint.')
+    from app.intel.learning import state as learning_state
+    try:
+        async with asyncio.timeout(1):
+            learning = await asyncio.to_thread(learning_state)
+    except (TimeoutError, OSError, ValueError, sqlite3.Error):
+        learning = {'state': 'Unavailable'}
+    jobs = learning.get('jobs', {})
+    train = jobs.get('train', {})
+    components['ML models'] = dict(state='Experimental only' if learning.get('state') == 'experimental_only' else learning['state'],
+        detail='Versioned research forecasts only. The operational executors do not consume these models.',
+        last=train.get('finished'), metrics={'Training': train.get('status', 'Waiting'),
+            'Next training due (UTC)': datetime.fromtimestamp(train['next_at'], timezone.utc).isoformat() if 'next_at' in train else None,
+            'NSE samples': learning.get('samples', {}).get('nse', 0), 'Crypto samples': learning.get('samples', {}).get('crypto', 0),
+            'Predictions': learning.get('predictions', 0), 'Recent model versions': len(learning.get('versions', []))})
     components['SSE stream'] = dict(state='Available',detail='Subscription counters are backend market fan-out counts, including internal consumers.',metrics={'NSE subscriptions':nse_stream.metrics.subscribers,'Crypto subscriptions':crypto_stream.metrics.subscribers})
     try:
         async with asyncio.timeout(1):
