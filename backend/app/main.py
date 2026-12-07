@@ -73,6 +73,7 @@ async def lifespan(app: FastAPI):
             await asyncio.gather(_nse_poller_task, return_exceptions=True)
         from app.data.kraken_provider import kraken_client
         await scheduler.stop()
+        await upstox_client.disconnect_websocket()
         await kraken_client.disconnect_websocket()
         logger.info("Shutting down")
 
@@ -145,14 +146,14 @@ async def _nse_rest_poller() -> None:
         try:
             syms = [s for s, n in _nse_wanted.items() if n > 0]
             if syms and market_status().get("is_open"):
-                if not upstox_client.ws_connected:
-                    syms_to_poll = syms
-                else:
-                    syms_to_poll = [s for s in syms if time.time() - _nse_last_price.get(s + "#ws", 0) > 10]
+                syms_to_poll = [s for s in syms if not upstox_client.ws_symbol_fresh(s, 10)]
                 if syms_to_poll:
                     t0 = _t.monotonic()
                     quotes = await upstox_client.get_market_quotes(syms_to_poll)
                     for sym, q in quotes.items():
+                        # A fresh WS tick may have arrived while REST was in flight.
+                        if upstox_client.ws_symbol_fresh(sym, 10):
+                            continue
                         ltp = q.get("last_price")
                         if ltp is None:
                             continue

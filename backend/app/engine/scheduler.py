@@ -279,6 +279,12 @@ class TradingScheduler:
         if self.start_time:
             self.uptime_seconds = (datetime.now() - self.start_time).total_seconds()
 
+        # Feed lifetime follows the exchange, not the operational entry switch.
+        if mode == 'live' and (ms['is_open'] or status == 'pre_open'):
+            await upstox_client.ensure_websocket(SCAN_SYMBOLS)
+        elif upstox_client.has_websocket_resources:
+            await upstox_client.disconnect_websocket()
+
         if not self.autonomous_enabled:
             if self.state != "idle":
                 self.state = "idle"
@@ -332,10 +338,6 @@ class TradingScheduler:
             logger.info("▶️  All safety gates passed — starting autonomous scan engine")
             self.state = "scanning"
             self.state_reason = ""
-            # Ensure WebSocket once before starting (NOT on every tick)
-            if not upstox_client.ws_connected and not getattr(upstox_client, "_ws_connecting", False):
-                logger.info("📡 Connecting Upstox WS before scan engine start")
-                await upstox_client.ensure_websocket(SCAN_SYMBOLS)
             asyncio.create_task(self.trader.run())
 
     # ---- Wake revalidation -------------------------------------------------
@@ -356,10 +358,6 @@ class TradingScheduler:
         ms = market_status(now)
         logger.info("Revalidation: market=%s auth=%s", ms["status"], upstox_client.auth_valid)
 
-        # Reconnect WebSocket if market is open
-        if ms.get("is_open"):
-            await upstox_client.ensure_websocket(SCAN_SYMBOLS)
-            logger.info("📡 WebSocket reconnected after wake")
 
     # ---- Auto-backup -------------------------------------------------------
 
@@ -430,11 +428,6 @@ class TradingScheduler:
         if not upstox_client._api_client:
             await upstox_client.initialize()
         await upstox_client.verify_authentication()
-
-        # Establish WebSocket (idempotent — no-op if already connected)
-        ws_ok = await upstox_client.ensure_websocket(SCAN_SYMBOLS)
-        if ws_ok:
-            logger.info("📡 WebSocket connected during pre-open warmup")
 
         quotes = await upstox_client.get_market_quotes(SCAN_SYMBOLS[:3])
         if quotes:

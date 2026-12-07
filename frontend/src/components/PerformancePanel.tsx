@@ -6,7 +6,9 @@ import { Market, money, useTerminalData } from '@/lib/terminal'
 const ranges = [['today','Today'],['24h','24H'],['7d','7D'],['30d','30D'],['90d','90D'],['all','All']] as const
 const metrics = [['equity','Equity'],['net','Net P&L'],['return_pct','Return'],['drawdown','Drawdown'],['realized','Realized'],['unrealized','Unrealized']] as const
 export interface Point { time: number; equity: number; net: number; realized: number; unrealized: number; return_pct: number | null; drawdown: number | null }
-export interface Performance { points: Point[]; daily_pnl: number | null; initial_capital: number | null; latest_at: number | null }
+interface SessionStats { completed_sessions: number; observed_sessions: number; target: number; comparable_target: number; net: number | null; average: number | null }
+interface ResearchTarget { daily_target: number; required_daily_return_pct: number | null; today_achievement_pct: number | null; today_at: number | null; from_date: string; calendar_complete: boolean; total: SessionStats; rolling_7d: SessionStats; rolling_30d: SessionStats }
+export interface Performance { points: Point[]; daily_pnl: number | null; initial_capital: number | null; latest_at: number | null; research_target?: ResearchTarget | null }
 
 export default function PerformancePanel({ market }: { market: Market }) {
   const [range, setRange] = useState<typeof ranges[number][0]>('7d')
@@ -32,6 +34,17 @@ export default function PerformancePanel({ market }: { market: Market }) {
     </div>
     <div className="work-panel-head performance-options"><select aria-label="Performance metric" className="input-field" value={metric} onChange={e => {setMetric(e.target.value as typeof metric);setCursor(null)}}>{metrics.map(([v,t]) => <option value={v} key={v}>{t}</option>)}</select>
       <div className="text-right"><span className="terminal-eyebrow">Today&apos;s P&L</span><div className="tabular-nums">{money(market,data?.daily_pnl,true)}</div></div></div>
+    {market === 'nse' && data?.research_target && <section aria-label="NSE research objective" className="performance-options">
+      <p className="terminal-note"><strong>NSE research objective</strong> · {money(market,data.research_target.daily_target)} net per trading session{data.research_target.required_daily_return_pct == null ? '' : ` (${data.research_target.required_daily_return_pct.toFixed(2)}% of starting capital)`}. Reporting only; does not affect orders or risk limits.</p>
+      <dl className="portfolio-strip">
+        <div><dt>Today vs target</dt><dd>{data.research_target.today_achievement_pct == null ? '—' : `${data.research_target.today_achievement_pct.toFixed(1)}%`}</dd></div>
+        <div><dt>7-day daily average</dt><dd>{money(market,data.research_target.rolling_7d.average,true)}</dd></div>
+        <div><dt>30-day daily average</dt><dd>{money(market,data.research_target.rolling_30d.average,true)}</dd></div>
+        <div><dt>Observed cumulative net</dt><dd>{money(market,data.research_target.total.net,true)}</dd></div>
+        <div><dt>Total session target</dt><dd>{money(market,data.research_target.total.target)}</dd></div>
+      </dl>
+      <p className="terminal-note">{data.research_target.total.observed_sessions}/{data.research_target.total.completed_sessions} completed sessions have consecutive closing marks · comparable target {money(market,data.research_target.total.comparable_target)} · since {data.research_target.from_date}. {data.research_target.calendar_complete ? 'Missing marks are not counted as zero.' : 'Calendar incomplete; targets only count verified sessions.'}</p>
+    </section>}
     {error && <p role="status" className="terminal-note">Performance feed unavailable. {data ? 'Showing the last response.' : error}</p>}
     <div className="performance-plot">
       {points.length === 0 ? <div className="terminal-empty"><strong>{!data && !error ? 'Loading valuation journal…' : 'No observed valuations in this range'}</strong><span>Snapshots are recorded every five minutes when holdings have valid fresh marks. Earlier values are not reconstructed.</span></div> : <>

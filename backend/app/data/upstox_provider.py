@@ -13,12 +13,12 @@ Token stored in macOS Keychain; never logged, never in URLs.
 from __future__ import annotations
 
 import asyncio
-import json
-import queue
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional
+from email.utils import parsedate_to_datetime
+from math import isfinite
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
@@ -39,7 +39,7 @@ NSE_SYMBOL_MAP: Dict[str, str] = {
     "TATASTEEL.NS":   "NSE_EQ|INE081A01020",
     "INFY.NS":        "NSE_EQ|INE009A01021",
     "HDFCBANK.NS":    "NSE_EQ|INE040A01034",
-    "ICICIBANK.NS":   "NSE_EQ|INE090A01013",
+    "ICICIBANK.NS":   "NSE_EQ|INE090A01021",
     "SBIN.NS":        "NSE_EQ|INE062A01020",
     "BHARTIARTL.NS":  "NSE_EQ|INE397D01024",
     "ITC.NS":         "NSE_EQ|INE154A01025",
@@ -77,12 +77,24 @@ class UpstoxClient:
         self._hist_api: Any = None            # HistoryV3Api
         self._streamer: Any = None            # MarketDataStreamerV3
 
-        # WebSocket state
-        self._ws_connected: bool = False
-        self._ws_authorized: bool = False
-        self._subscribed: set = set()
-        self._price_callbacks: List[Callable] = []
-        self._last_price_ts: Dict[str, float] = {}
+        self._ws_connected = False
+        self._ws_connecting = False
+        self._subscribed: set[str] = set()
+        self._ws_desired: set[str] = set()
+        self._ws_lock = asyncio.Lock()
+        self._ws_inbox: asyncio.Queue | None = None
+        self._ws_worker: asyncio.Task | None = None
+        self._ws_pending = threading.BoundedSemaphore(512)
+        self._ws_retry_at = 0.0
+        self._ws_deadline = 0.0
+        self._ws_failures = 0
+        self._ws_opened_at = 0.0
+        self._ws_auth_blocked = False
+        self._ws_last_error: str | None = None
+        self._ws_attempts = 0
+        self._ws_messages = 0
+        self._ws_dropped = 0
+        self._ws_symbols: dict[str, dict] = {}
 
         # Auth state
         self.auth_valid: bool = False
@@ -91,14 +103,6 @@ class UpstoxClient:
         # Data source tracking
         self._data_mode: str = "live"
         self._last_data_update: Optional[datetime] = None
-
-        # Async bridge for WS (lazy init — no event loop at import time)
-        self._ws_msg_queue: Any = None
-        self._ws_loop: Optional[asyncio.AbstractEventLoop] = None
-        import queue as _stdlib_queue
-        self._ws_thread_queue: _stdlib_queue.Queue = _stdlib_queue.Queue()
-        self._ws_reconnect_count: int = 0
-        self._ws_connecting: bool = False
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -109,6 +113,8 @@ class UpstoxClient:
             logger.warning("No Analytics Token in Keychain — run: python -m app.cli set")
             return False
 
+        if self.token != token:
+            self._ws_auth_blocked = False
         self.token = token
 
         try:
@@ -153,6 +159,10 @@ class UpstoxClient:
     @property
     def ws_connected(self) -> bool:
         return self._ws_connected
+
+    @property
+    def has_websocket_resources(self) -> bool:
+        return self._streamer is not None or self._ws_worker is not None
 
     def is_stale(self, max_age_seconds: int = STALE_PRICE_SECONDS) -> bool:
         if not self._last_data_update:
@@ -355,261 +365,210 @@ class UpstoxClient:
             logger.error("V3 historical error for %s: %s", symbol, e)
             return pd.DataFrame()
 
-    # ---- WebSocket V3 (MarketDataStreamerV3) -------------------------------
-
-    def connect_websocket(self, main_loop: Optional[asyncio.AbstractEventLoop] = None) -> bool:
-        """Connect using the official MarketDataStreamerV3.
-
-        The SDK uses a synchronous websocket-client thread that calls
-        back through `on()` listeners. We bridge to our asyncio loop
-        via a thread-safe queue.Queue → asyncio.Queue pump.
-
-        Auto-reconnect is handled by the on_close callback.
-        """
-        # Guard against concurrent connections (prevents 429 floods)
-        if self._ws_connecting:
-            logger.debug("WS connect already in progress — skipping")
-            return False
-        self._ws_connecting = True
-
-        if not self._api_client or not self.token:
-            logger.warning("Cannot connect WS — no API client or token")
-            self._ws_connecting = False
-            return False
-
-        try:
-            from upstox_client.feeder import MarketDataStreamerV3
-        except ImportError:
-            logger.error("Cannot import MarketDataStreamerV3 from SDK")
-            self._ws_connecting = False
-            return False
-
-        # Store the main event loop for use in WS callbacks
-        if main_loop is not None:
-            self._ws_loop = main_loop
-        else:
-            try:
-                self._ws_loop = asyncio.get_running_loop()
-            except RuntimeError:
-                if self._ws_loop is None:
-                    logger.warning("No event loop available for WS bridge")
-                self._ws_connecting = False
-                return False
-
-        if self._ws_msg_queue is None:
-            self._ws_msg_queue = asyncio.Queue()
-
-        # Thread-safe bridge queue
-        import queue as std_queue
-        if not hasattr(self, '_ws_thread_queue') or self._ws_thread_queue is None:
-            self._ws_thread_queue = std_queue.Queue()
-
-        # Track reconnection attempts for backoff
-        self._ws_reconnect_count = 0
-        self._ws_max_reconnect_delay = 60  # cap backoff at 60 s
-
-        streamer = MarketDataStreamerV3(
-            api_client=self._api_client,
-            instrumentKeys=[],
-            mode="ltpc",
-        )
-
-        def _enqueue(item):
-            try:
-                # Thread-safe: push to stdlib Queue, then schedule a pump to asyncio.Queue
-                self._ws_thread_queue.put_nowait(item)
-                if self._ws_loop is not None and self._ws_loop.is_running():
-                    self._ws_loop.call_soon_threadsafe(self._pump_thread_queue)
-            except Exception:
-                pass
-
-        def on_open():
-            self._ws_connected = True
-            self._ws_authorized = True
-            self._ws_reconnect_count = 0
-            self._ws_connecting = False
-            logger.info("✅ V3 WebSocket connected (streamer)")
-            _enqueue({"type": "ws_open", "instrument_key": ""})
-
-        def on_message(message_dict):
-            self._last_data_update = datetime.now(timezone.utc)
-            provider_ts = time.time()
-            # Parse the SDK message — extract LTP from common fields
-            parsed = {"type": "ws_message"}
-            ltp_val = None
-            ik_val = ""
-            if hasattr(message_dict, "feeds"):
-                for feed_key, feed in message_dict.feeds.items():
-                    if hasattr(feed, "ltpc"):
-                        ltp_val = float(feed.ltpc.ltp if hasattr(feed.ltpc, "ltp") else 0)
-                        ik_val = str(feed_key) if feed_key else ""
-                        parsed["ltp"] = ltp_val
-                        parsed["instrument_key"] = ik_val
-            elif isinstance(message_dict, dict):
-                parsed = {**message_dict, "type": "ws_message"}
-                ltp_val = parsed.get("ltp") or parsed.get("last_price")
-                ik_val = parsed.get("instrument_key", "")
-            _enqueue(parsed)
-
-            # Fan-out into shared nse_stream (non-blocking)
-            if ltp_val and ik_val:
-                sym = INSTRUMENT_KEY_TO_SYMBOL.get(ik_val)
-                if sym is None:
-                    for _ik, _s in INSTRUMENT_KEY_TO_SYMBOL.items():
-                        if _ik in str(ik_val):
-                            sym = _s
-                            break
-                if sym:
-                    loop_ = self._ws_loop
-                    if loop_ is not None and loop_.is_running():
-                        from app.data.market_stream import nse_stream as _ns
-                        import time as _tm
-                        try:
-                            from app import main as _m
-                            _m._nse_last_price[sym + "#ws"] = _tm.time()
-                        except Exception as exc:
-                            logger.debug("ws freshness mark skipped: %s", exc)
-                        asyncio.run_coroutine_threadsafe(
-                            _ns.ingest(sym, float(ltp_val), source="upstox_ws",
-                                       provider_ts=_tm.monotonic()), loop_)
-
-        def on_error(error):
-            err_str = str(error)
-            # Don't reconnect on rate-limit (429)
-            if "429" in err_str:
-                logger.warning("V3 WebSocket rate-limited (429) — skipping reconnect")
-                self._ws_connected = False
-                self._ws_connecting = False
-                return
-            logger.error("V3 WebSocket error: %s", error)
-            self._ws_connected = False
-
-        def on_close(code, msg):
-            logger.warning("V3 WebSocket closed (code=%s msg=%s)", code, msg)
-            self._ws_connected = False
-            self._ws_connecting = False
-            _enqueue({"type": "ws_close", "code": code})
-            # Do NOT auto-reconnect — REST polling via SSE price-stream handles NSE prices.
-            # The scheduler will retry WS on the next pre-open warmup or scan start.
-
-        streamer.on("open", on_open)
-        streamer.on("message", on_message)
-        streamer.on("error", on_error)
-        streamer.on("close", on_close)
-
-        try:
-            streamer.connect()
-            self._streamer = streamer
-            logger.info("Upstox V3 streamer connect() called")
-            return True
-        except Exception as e:
-            logger.error("Failed to connect V3 streamer: %s", e)
-            return False
+    # ---- WebSocket V3 (official SDK) ---------------------------------------
 
     async def ensure_websocket(self, symbols: Optional[List[str]] = None) -> bool:
-        """Idempotent connect-and-subscribe — safe to call repeatedly.
-
-        Called by the scheduler at pre-open warmup and at the start of
-        every live-market scan cycle.  No manual API call needed.
-        """
-        if not self._api_client or not self.token:
-            await self.initialize()
-            if not self._api_client:
+        """Advance the single feed connection without waiting for a handshake."""
+        async with self._ws_lock:
+            for symbol in symbols or []:
+                if symbol.upper() in NSE_SYMBOL_MAP:
+                    self._ws_desired.add(NSE_SYMBOL_MAP[symbol.upper()])
+            now = time.monotonic()
+            if self._ws_connecting and now >= self._ws_deadline:
+                self._ws_failed('handshake_timeout', now)
+            if self._streamer and not (self._ws_connected or self._ws_connecting):
+                await self._close_streamer()
+            if self._ws_connected:
+                extra = self._ws_desired - self._subscribed
+                if extra:
+                    try:
+                        await asyncio.to_thread(self._streamer.subscribe, sorted(extra), 'ltpc')
+                    except Exception as exc:
+                        self._ws_failed(type(exc).__name__, now)
+                    else:
+                        if self._ws_connected:
+                            self._subscribed.update(extra)
+                return self._ws_connected
+            if (self._ws_connecting or now < self._ws_retry_at or self._ws_auth_blocked
+                    or not self._ws_desired):
+                return False
+            if not self._api_client and not await self.initialize():
+                self._ws_failed('credentials_unavailable', now)
                 return False
 
-        # Connect if not already (connect_websocket is thread-safe via SDK)
-        if not self._ws_connected:
-            # Offload to thread — connect_websocket is synchronous
+            from upstox_client.feeder import MarketDataStreamerV3
+            if self._ws_worker is None or self._ws_worker.done():
+                self._ws_inbox = asyncio.Queue(maxsize=512)
+                self._ws_worker = asyncio.create_task(self._read_ws(), name='upstox-v3-feed')
             loop = asyncio.get_running_loop()
-            ok = await loop.run_in_executor(None, self.connect_websocket)
-            if not ok:
-                return False
-            # Give the WS thread a moment
-            await asyncio.sleep(0.5)
+            keys = set(self._ws_desired)
+            streamer = MarketDataStreamerV3(self._api_client, sorted(keys), 'ltpc')
+            # The SDK otherwise starts its own retries (including on close after 429).
+            streamer.auto_reconnect(False)
 
-        # Subscribe to the requested symbols (renews stale subscriptions)
-        if symbols:
-            keys = [nse_symbol_to_instrument_key(s) for s in symbols]
-            self._subscribed.update(keys)
-            if self._streamer and self._ws_connected:
+            def dispatch(callback, *args):
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(callback, streamer, *args)
+                    except RuntimeError:
+                        if not loop.is_closed():
+                            raise
+
+            def message(payload):
+                received_mono, received_wall = time.monotonic(), time.time()
+                if self._ws_pending.acquire(blocking=False):
+                    dispatch(self._queue_ws, payload, received_mono, received_wall)
+                else:
+                    self._ws_dropped += 1
+
+            streamer.on('open', lambda: dispatch(self._ws_open, keys))
+            streamer.on('message', message)
+            streamer.on('error', lambda error: dispatch(self._ws_error, error))
+            streamer.on('close', lambda code, _reason: dispatch(self._ws_closed, code))
+            self._streamer = streamer  # register before callbacks can run
+            self._ws_connecting = True
+            self._ws_deadline = now + 20
+            self._ws_attempts += 1
+            try:
+                await asyncio.to_thread(streamer.connect)
+            except Exception as exc:
+                self._ws_error(streamer, exc)
+            return self._ws_connected
+
+    def _ws_open(self, streamer, keys):
+        if streamer is not self._streamer or not self._ws_connecting:
+            return
+        self._ws_connected = True
+        self._ws_connecting = False
+        self._ws_opened_at = time.monotonic()
+        self._subscribed = keys  # SDK sends initial subscriptions before emitting open
+        logger.info('Upstox V3 socket opened; requested %d LTPC instruments', len(keys))
+
+    def _ws_failed(self, reason, now, retry_after=0):
+        self._ws_connected = self._ws_connecting = False
+        self._subscribed.clear()
+        self._ws_last_error = reason
+        self._ws_failures += 1
+        base = 120 if reason == 'HTTP 429' else 15
+        delay = max(retry_after, min(600, base * 2 ** min(self._ws_failures - 1, 6)))
+        self._ws_retry_at = max(self._ws_retry_at, now + delay)
+        logger.warning('Upstox V3 feed unavailable (%s); retry deferred at least %.0fs', reason, delay)
+
+    def _ws_error(self, streamer, error):
+        if streamer is not self._streamer or not (self._ws_connected or self._ws_connecting):
+            return
+        status = getattr(error, 'status_code', None)
+        retry_after = 0
+        for key, value in (getattr(error, 'resp_headers', None) or {}).items():
+            if key.lower() == 'retry-after':
                 try:
-                    loop = asyncio.get_running_loop()
-                    _keys = list(keys)
-                    await loop.run_in_executor(None, self._streamer.subscribe, _keys, "ltpc")
-                    logger.info("📡 WS subscribed to %d instruments", len(keys))
-                except Exception as e:
-                    logger.warning("WS subscribe error: %s", e)
+                    retry_after = float(value)
+                except (TypeError, ValueError):
+                    try:
+                        retry_after = parsedate_to_datetime(value).timestamp() - time.time()
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+        if status == 401:
+            self._ws_auth_blocked = True  # cleared on credential change, not by REST success
+        # SDK exceptions can contain headers or signed redirect URLs; don't log raw values.
+        self._ws_failed(f'HTTP {status}' if status else type(error).__name__, time.monotonic(), retry_after)
 
-        return self._ws_connected
+    def _ws_closed(self, streamer, code):
+        if streamer is self._streamer and (self._ws_connected or self._ws_connecting):
+            self._ws_failed(f'closed ({code})', time.monotonic())
+
+    async def _close_streamer(self):
+        streamer, self._streamer = self._streamer, None
+        if streamer and streamer.feeder:
+            try:
+                await asyncio.to_thread(streamer.disconnect)
+            except Exception as exc:
+                logger.warning('Upstox V3 disconnect failed (%s)', type(exc).__name__)
 
     async def disconnect_websocket(self) -> None:
-        """Disconnect the WebSocket streamer."""
-        self._ws_connected = False
-        self._ws_reconnect_count = 99  # suppress reconnection in on_close
-        if self._streamer:
-            try:
-                loop = asyncio.get_running_loop()
-                await loop.run_in_executor(None, self._streamer.disconnect)
-            except Exception:
-                pass
-            self._streamer = None
-        logger.info("V3 WebSocket disconnected")
+        async with self._ws_lock:
+            self._ws_connected = self._ws_connecting = False
+            self._subscribed.clear()
+            await self._close_streamer()
+            if self._ws_worker:
+                self._ws_worker.cancel()
+                await asyncio.gather(self._ws_worker, return_exceptions=True)
+                self._ws_worker = None
+            self._ws_inbox = None
 
-    def subscribe(self, symbols: List[str]) -> None:
-        """Subscribe to real-time updates via the SDK streamer."""
-        keys = [nse_symbol_to_instrument_key(s) for s in symbols]
-        self._subscribed.update(keys)
-
-        if not self._streamer or not self._ws_connected:
-            if not self.connect_websocket():
-                return
-            # Give the WS a moment to connect before subscribing
-            time.sleep(0.5)
-
-        if self._streamer and self._ws_connected:
-            try:
-                self._streamer.subscribe(keys, "ltpc")
-                logger.info("Subscribed to %d instruments via V3 streamer", len(keys))
-            except Exception as e:
-                logger.error("V3 subscribe error: %s", e)
-
-    def unsubscribe(self, symbols: List[str]) -> None:
-        keys = [nse_symbol_to_instrument_key(s) for s in symbols]
-        self._subscribed.difference_update(keys)
-        if self._streamer and self._ws_connected:
-            try:
-                self._streamer.unsubscribe(keys)
-            except Exception as e:
-                logger.error("V3 unsubscribe error: %s", e)
-
-    # ---- async message pump ------------------------------------------------
-
-    def _pump_thread_queue(self):
-        """Drain the thread-safe queue into the asyncio queue (runs on event-loop thread)."""
-        if self._ws_msg_queue is None:
+    def _queue_ws(self, streamer, payload, received_mono, received_wall):
+        self._ws_pending.release()
+        if streamer is not self._streamer or not self._ws_connected or self._ws_inbox is None:
             return
-        import queue as std_queue
         try:
-            while True:
-                item = self._ws_thread_queue.get_nowait()
-                try:
-                    self._ws_msg_queue.put_nowait(item)
-                except asyncio.QueueFull:
-                    pass
-        except std_queue.Empty:
-            pass
+            self._ws_inbox.put_nowait((streamer, payload, received_mono, received_wall))
+        except asyncio.QueueFull:
+            self._ws_dropped += 1
 
-    async def receive_ws_messages(self):
-        """Yield parsed messages from the WebSocket bridge queue."""
+    async def _read_ws(self):
         while True:
-            try:
-                msg = await asyncio.wait_for(self._ws_msg_queue.get(), timeout=1.0)
-                yield msg
-            except asyncio.TimeoutError:
-                yield None
+            streamer, payload, received_mono, received_wall = await self._ws_inbox.get()
+            if streamer is self._streamer and self._ws_connected:
+                try:
+                    await self._ingest_ws(payload, received_mono, received_wall)
+                except Exception as exc:
+                    logger.warning('Upstox V3 market event processing failed (%s)', type(exc).__name__)
 
-    def on_price_update(self, callback: Callable) -> None:
-        self._price_callbacks.append(callback)
+    async def _ingest_ws(self, payload, received_mono, received_wall):
+        from app.data.market_stream import nse_stream
+        from app.engine.quote_safety import exchange_epoch, fresh
+        self._ws_messages += 1
+        if not isinstance(payload, dict) or not isinstance(payload.get('feeds'), dict):
+            return  # market status messages aren't market ticks
+        for key, feed in payload['feeds'].items():
+            symbol = INSTRUMENT_KEY_TO_SYMBOL.get(key)
+            if key not in self._subscribed or not symbol or not isinstance(feed, dict):
+                continue
+            ltpc = feed.get('ltpc')
+            if not isinstance(ltpc, dict):
+                continue
+            stamp = exchange_epoch(ltpc.get('ltt'))
+            try:
+                price = float(ltpc['ltp'])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not isfinite(price) or price <= 0 or not fresh(stamp, STALE_PRICE_SECONDS, received_wall):
+                continue
+            previous = self._ws_symbols.get(symbol, {})
+            if stamp < previous.get('exchange_epoch', 0) or (stamp, price) == (previous.get('exchange_epoch'), previous.get('price')):
+                continue
+            exchange_iso = datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat()
+            await nse_stream.ingest(symbol, price, source='upstox_ws',
+                                    exchange_ts=exchange_iso, provider_ts=received_mono)
+            self._ws_symbols[symbol] = dict(
+                count=previous.get('count', 0) + 1, price=price, exchange_epoch=stamp,
+                received_mono=received_mono, exchange_timestamp=exchange_iso,
+                ltt_to_receipt_ms=round((received_wall - stamp) * 1000, 3),
+            )
+            self._last_data_update = datetime.fromtimestamp(received_wall, tz=timezone.utc)
+            if received_mono - self._ws_opened_at >= 60:
+                self._ws_failures = 0  # don't reset backoff for a socket that immediately flaps
+
+    def ws_symbol_fresh(self, symbol, max_age):
+        from app.engine.quote_safety import fresh
+        item = self._ws_symbols.get(symbol)
+        return bool(self._ws_connected and item and item['received_mono'] >= self._ws_opened_at
+                    and time.monotonic() - item['received_mono'] <= max_age
+                    and fresh(item['exchange_epoch'], max_age))
+
+    def websocket_status(self):
+        return dict(connecting=self._ws_connecting, attempts=self._ws_attempts,
+                    last_error=self._ws_last_error, auth_blocked=self._ws_auth_blocked,
+                    retry_after_s=round(max(0, self._ws_retry_at - time.monotonic()), 1),
+                    messages=self._ws_messages, dropped=self._ws_dropped,
+                    symbols={symbol: dict(count=item.get('count', 0),
+                                           exchange_timestamp=item.get('exchange_timestamp'),
+                                           age_s=round(time.time() - item['exchange_epoch'], 3) if item else None,
+                                           fresh=self.ws_symbol_fresh(symbol, STALE_PRICE_SECONDS),
+                                           ltt_to_receipt_ms=item.get('ltt_to_receipt_ms'))
+                             for key in sorted(self._ws_desired)
+                             for symbol in [INSTRUMENT_KEY_TO_SYMBOL[key]]
+                             for item in [self._ws_symbols.get(symbol, {})]})
 
 
 # Global singleton

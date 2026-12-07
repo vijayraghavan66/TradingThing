@@ -73,6 +73,7 @@ logs/
 
 # Backups
 backups/*.bak
+/backups/recovery/
 
 # Runtime state (never commit token state)
 .pids/

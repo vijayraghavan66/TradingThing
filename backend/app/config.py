@@ -16,8 +16,9 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = "sqlite+aiosqlite:///./paper_trading.db"
 
-    # Virtual Capital
+    # Virtual capital and research reporting only (never used by execution).
     VIRTUAL_CAPITAL: float = 100_000.0
+    NSE_DAILY_RESEARCH_TARGET_INR: float = Field(default=2000, gt=0, le=1_000_000_000, allow_inf_nan=False)
 
     # Upstox – only the Analytics Token is needed (no API key / secret)
     UPSTOX_ANALYTICS_TOKEN: Optional[str] = None

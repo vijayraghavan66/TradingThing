@@ -52,3 +52,13 @@ Operational crypto autonomous entries must stay off during validation. Do not ba
 - [x] PaperTrade Ollama requests use finite idle expiry; initialization no longer loads a model. An actual local 5-second lease evicted `llama3.2:3b` after 5.06 seconds; production default is 120 seconds. No shared service restart, global unload, or changes to unrelated client settings.
 - [x] Isolated HTTP startup on a consistent copy of the old schema passed, with two additive tables and the documented order header. 87 backend, 21 frontend and 2 simulator tests passed; all 15 targeted reliability tests passed again.
 - [ ] Live NSE session, direct NSE circular cross-check, Kraken account/pair tariff and multi-day soak remain pending. Keep crypto operational autonomy disabled.
+
+## Profitability research follow-up
+
+- [x] Reviewed consistent read-only copies of the operational, shadow and learning databases. No operational fills since the start of the observed window; retained experimental fills were loss-making after costs. Settled directional forecasts were not executed and do not demonstrate a profitable policy.
+- [x] Reporting-only NSE session target defaults to INR 2,000. Consecutive near-close observations, incomplete-coverage counts, and currency separation are tested. Missing days are neither zero nor imputed.
+- [x] Research-only official instrument discovery, spread/liquidity/cost ranking, and Kraken BBO/trade capture and latency replay. The live sample had 780 BBO updates and 47 trades in 35 seconds; no tested horizon generated a simulated fill. This short sample cannot validate Flash Trading.
+- [ ] Pending: live universe expansion, historical depth with point-in-time constituents, validated opportunity ranking and new strategy books, longer Flash captures, calibrated multi-horizon challengers, virtual capital sensitivity, and periodic resource testing. No operational promotion or risk changes.
+- [ ] Kraken account-tier fee unverified. Public instrument metadata and ticker endpoints were accessible, but the official schedule timed out. Upstox tariff accessible; costs still differ across operational and shadow simulators. NSE feed timed out during the audit after genuine subscribed-symbol events had previously arrived; REST fallback retained.
+
+Runtime data, private audit results and browser captures remain local.

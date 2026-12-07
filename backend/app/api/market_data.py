@@ -215,6 +215,7 @@ async def upstox_status():
         "api_connected": bool(upstox_client._api_client and upstox_client.token),
         "auth_verified": upstox_client.auth_valid,
         "websocket_connected": upstox_client.ws_connected,
+        "websocket": upstox_client.websocket_status(),
         "subscribed_instruments": len(upstox_client._subscribed),
         "data_mode": upstox_client.data_mode,
         "stale": upstox_client.is_stale(),
@@ -259,8 +260,12 @@ async def connect_upstox_websocket():
         if not await upstox_client.initialize():
             raise HTTPException(400, "No Analytics Token — POST /market/upstox/set-token first")
 
-    ok = upstox_client.connect_websocket()
-    return {"success": ok, "message": "WebSocket connected" if ok else "Connection failed"}
+    from app.core.market_calendar import market_status
+    from app.engine.auto_trader import SCAN_SYMBOLS
+    if market_status()['status'] not in ('open', 'pre_open') or upstox_client.data_mode != 'live':
+        raise HTTPException(409, 'Live NSE feed is outside its scheduled session')
+    ok = await upstox_client.ensure_websocket(SCAN_SYMBOLS)
+    return {"success": ok, "websocket": upstox_client.websocket_status()}
 
 
 class SubscribeRequest(BaseModel):
@@ -269,8 +274,14 @@ class SubscribeRequest(BaseModel):
 @router.post("/upstox/subscribe")
 async def subscribe_instruments(body: SubscribeRequest):
     """Subscribe to V3 WebSocket for given NSE symbols."""
-    try:
-        upstox_client.subscribe(body.symbols)
-        return {"success": True, "subscribed": len(body.symbols)}
-    except Exception as e:
-        raise HTTPException(500, str(e))
+    from app.core.market_calendar import market_status
+    from app.data.upstox_provider import NSE_SYMBOL_MAP
+    if market_status()['status'] not in ('open', 'pre_open') or upstox_client.data_mode != 'live':
+        raise HTTPException(409, 'Live NSE feed is outside its scheduled session')
+    symbols = {symbol.upper() for symbol in body.symbols}
+    if not symbols or not symbols.issubset(NSE_SYMBOL_MAP):
+        raise HTTPException(400, 'Provide supported NSE symbols')
+    await upstox_client.ensure_websocket(sorted(symbols))
+    count = sum(NSE_SYMBOL_MAP[s] in upstox_client._subscribed for s in symbols)
+    return {"success": count == len(symbols), "subscribed": count,
+            "websocket": upstox_client.websocket_status()}

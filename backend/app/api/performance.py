@@ -1,6 +1,6 @@
 """Bounded, observed operational portfolio marks. No historical reconstruction."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
@@ -41,6 +41,8 @@ async def capture(market, now=None):
     async with AsyncSessionLocal() as db:
         data = await (get_portfolio(db, create=False) if market == 'nse' else read_crypto_portfolio(db, create=False))
     if not data or any(p.get('valuation_stale', True) for p in data['positions']):
+        return False
+    if data.get('valuation', {}).get('source') == 'valuation_journal':
         return False
     p = data['portfolio']
     equity, cash, initial, realized, unrealized = [cents(p[k]) for k in ('total_equity', 'cash_balance', 'initial_capital', 'realized_pnl', 'unrealized_pnl')]
@@ -95,6 +97,18 @@ async def performance(market: Literal['nse', 'crypto'], range: Literal['today', 
     latest = await db.scalar(query.order_by(Valuation.bucket.desc()).limit(1))
     # An old observation is not a day-open baseline. Do not estimate missing days.
     daily = (latest.equity-before.equity)/100 if before and latest and latest.observed_at >= day and day-before.observed_at <= 2*INTERVAL else None
+    target = None
+    if market == 'nse':
+        from app.api.profit_objective import objective, START
+        from app.config import settings
+        days_back = max(START, now.date() - timedelta(days=89)) - timedelta(days=14)
+        boundary = datetime.combine(days_back, datetime.min.time(), now.tzinfo).timestamp()
+        # This only reads the retained journal. The target never reaches order execution.
+        target_rows = rows if cutoff <= boundary else (await db.scalars(
+            query.where(Valuation.observed_at >= boundary).order_by(Valuation.bucket))).all()
+        target = objective(target_rows, now, cents(settings.NSE_DAILY_RESEARCH_TARGET_INR),
+                           latest.initial if latest else cents(settings.VIRTUAL_CAPITAL))
+        daily = target['today_net']
     return dict(market=market, currency='INR' if market == 'nse' else 'USD', points=points, daily_pnl=daily,
                 latest_at=latest.observed_at if latest else None, initial_capital=latest.initial/100 if latest else None,
-                retention_days=90, sample_seconds=INTERVAL)
+                retention_days=90, sample_seconds=INTERVAL, research_target=target)

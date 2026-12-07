@@ -143,12 +143,11 @@ class CryptoAutoTrader:
                 await db.commit()
                 await db.refresh(portfolio)
 
-            # Existing positions
-            result = await db.execute(
-                select(CryptoPosition).where(CryptoPosition.portfolio_id == portfolio.id)
-            )
-            positions: List[CryptoPosition] = list(result.scalars().all())
-            position_symbols = {p.symbol for p in positions}
+            # Execution can roll back and expire all ORM instances in this session.
+            # Carry only scalar values across order attempts.
+            portfolio_id = portfolio.id
+            position_query = select(CryptoPosition.symbol).where(CryptoPosition.portfolio_id == portfolio_id)
+            position_symbols = set(await db.scalars(position_query))
 
             # ---- prices (fetch fresh if needed) ----
             if kraken_client.is_stale(STALE_THRESHOLD_S):
@@ -288,8 +287,6 @@ class CryptoAutoTrader:
                                      ai.get("signal_type", "hold"), pub_confidence, ai.get("reasoning", ""))
 
             # ---- Step 3: ensemble voting & trade ----
-            can_open = len(position_symbols) < CRYPTO_MAX_POSITIONS
-
             for sym, signals in all_signals.items():
                 buy_votes = sum(1 for s in signals if s["signal"] == SignalType.BUY)
                 sell_votes = sum(1 for s in signals if s["signal"] == SignalType.SELL)
@@ -300,13 +297,9 @@ class CryptoAutoTrader:
 
                 if sym in position_symbols:
                     if sell_votes > buy_votes and avg_conf >= CRYPTO_MIN_CONFIDENCE:
-                        await self._execute_sell(db, portfolio, sym)
-                        # Refresh positions after sell
-                        result2 = await db.execute(
-                            select(CryptoPosition).where(CryptoPosition.portfolio_id == portfolio.id)
-                        )
-                        position_symbols = {p2.symbol for p2 in result2.scalars().all()}
-                elif can_open:
+                        await self._execute_sell(db, portfolio_id, sym)
+                        position_symbols = set(await db.scalars(position_query))
+                elif len(position_symbols) < CRYPTO_MAX_POSITIONS:
                     if buy_votes > sell_votes and avg_conf >= CRYPTO_MIN_CONFIDENCE:
                         price = prices.get(sym, 0)
                         # Per-symbol freshness check — must have a tick for this symbol
@@ -314,19 +307,17 @@ class CryptoAutoTrader:
                             logger.debug("Reject %s BUY — symbol data stale", sym)
                             continue
                         if price > 0:
-                            if await self._execute_buy(db, portfolio, sym, price):
+                            if await self._execute_buy(db, portfolio_id, sym, price):
                                 self.trades_placed += 1
-                            can_open = len(position_symbols) < CRYPTO_MAX_POSITIONS - 1
-                            # Refresh
-                            result2 = await db.execute(
-                                select(CryptoPosition).where(CryptoPosition.portfolio_id == portfolio.id)
-                            )
-                            position_symbols = {p2.symbol for p2 in result2.scalars().all()}
+                            position_symbols = set(await db.scalars(position_query))
 
     # ---- buy / sell --------------------------------------------------------
 
-    async def _execute_buy(self, db, portfolio: CryptoPortfolio, symbol: str, price: float) -> bool | None:
-        max_usd = portfolio.cash_balance * (CRYPTO_POSITION_SIZE_PCT / 100)
+    async def _execute_buy(self, db, portfolio_id: int, symbol: str, price: float) -> bool | None:
+        cash = await db.scalar(select(CryptoPortfolio.cash_balance).where(CryptoPortfolio.id == portfolio_id))
+        if cash is None:
+            return
+        max_usd = cash * (CRYPTO_POSITION_SIZE_PCT / 100)
         qty = max_usd / price if price > 0 else 0
         if qty <= 0:
             return
@@ -357,23 +348,22 @@ class CryptoAutoTrader:
             publish_execution("crypto", symbol, "buy", qty, price, False, e.message)
             logger.warning("❌ CRYPTO-AUTO-BUY rejected: %s — %s", symbol, e.message)
 
-    async def _execute_sell(self, db, portfolio: CryptoPortfolio, symbol: str) -> None:
-        result = await db.execute(
-            select(CryptoPosition).where(
-                CryptoPosition.portfolio_id == portfolio.id,
+    async def _execute_sell(self, db, portfolio_id: int, symbol: str) -> None:
+        quantity = await db.scalar(
+            select(CryptoPosition.quantity).where(
+                CryptoPosition.portfolio_id == portfolio_id,
                 CryptoPosition.symbol == symbol,
             )
         )
-        position = result.scalars().first()
-        if not position or position.quantity <= 0:
+        if quantity is None or quantity <= 0:
             return
 
-        logger.info("🤖 CRYPTO-AUTO-SELL %.6f %s", position.quantity, symbol)
+        logger.info("🤖 CRYPTO-AUTO-SELL %.6f %s", quantity, symbol)
         try:
             sell_result = await crypto_executor.execute(
-                db=db, symbol=symbol, side="sell", quantity=position.quantity, is_autonomous=True,
+                db=db, symbol=symbol, side="sell", quantity=quantity, is_autonomous=True,
             )
-            publish_execution("crypto", symbol, "sell", position.quantity, 0,
+            publish_execution("crypto", symbol, "sell", quantity, 0,
                               sell_result.get("success", False), sell_result.get("message", ""),
                               sell_result.get("realized_pnl"))
             if sell_result.get("success"):
@@ -381,7 +371,7 @@ class CryptoAutoTrader:
             else:
                 logger.warning("❌ CRYPTO-AUTO-SELL rejected: %s — %s", symbol, sell_result.get("message"))
         except CryptoTransactionError as e:
-            publish_execution("crypto", symbol, "sell", position.quantity, 0, False, e.message)
+            publish_execution("crypto", symbol, "sell", quantity, 0, False, e.message)
             logger.warning("❌ CRYPTO-AUTO-SELL rejected: %s — %s", symbol, e.message)
 
     # ---- status ------------------------------------------------------------

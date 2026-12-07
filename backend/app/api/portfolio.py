@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.models.base import get_db
 from app.models.portfolio import Portfolio
@@ -53,32 +53,45 @@ async def get_portfolio(db: AsyncSession, create=True):
     from app.engine.quote_safety import fresh
     result = await db.execute(select(Position).where(Position.portfolio_id == portfolio.id))
     positions = list(result.scalars().all())
+    from app.core.market_calendar import market_status
+    from app.engine.quote_safety import exchange_epoch
+
+    live = get_data_mode() == 'live'
+    is_open = market_status()['is_open'] if live else None
     marks = {}
+    position_values = {}
+    total_mv = total_unreal = 0.0
     for p in positions:
+        price = p.current_price
         tick = nse_stream.latest.get(p.symbol)
-        if get_data_mode() == 'live' and tick and isfinite(tick.price) and tick.price > 0 and fresh(tick.exchange_ts, 120):
+        if live and tick and isfinite(tick.price) and tick.price > 0 and fresh(tick.exchange_ts, 120):
             marks[p.id] = tick.exchange_ts
-            p.current_price = tick.price
+            price = tick.price
+        basis = p.cost_basis()
+        value = _round_paise(p.quantity * price)
+        unrealized = _round_paise(value - basis)
+        position_values[p.id] = {
+            'current_price': price, 'market_value': value, 'unrealized_pnl': unrealized,
+            'unrealized_pnl_percent': _round_paise(unrealized / basis * 100) if basis > 0 else 0.0,
+        }
+        total_mv = _round_paise(total_mv + value)
+        total_unreal = _round_paise(total_unreal + unrealized)
+    valuation_at = None
+    if not positions:
+        status, source = 'cash_only', 'ledger'
+    elif len(marks) == len(positions):
+        status, source = ('fresh' if is_open else 'market_closed'), 'exchange_quotes'
+        valuation_at = int(min(exchange_epoch(stamp) for stamp in marks.values()))
+    else:
+        status, source = 'stale', 'stored_position_marks'
+        snapshot = await _matching_nse_valuation(db, portfolio, positions) if live else None
+        if snapshot is not None:
+            status, source = ('stale' if is_open else 'market_closed'), 'valuation_journal'
+            valuation_at = snapshot.observed_at
+            total_mv = (snapshot.equity - snapshot.cash) / 100
+            total_unreal = snapshot.unrealized / 100
 
-    # recompute market value & unrealized using position.cost_basis()
-    total_mv = 0.0
-    total_unreal = 0.0
-    for p in positions:
-        p.market_value = _round_paise(p.quantity * p.current_price)
-        cb = p.cost_basis()
-        p.unrealized_pnl = _round_paise(p.market_value - cb)
-        if cb > 0:
-            p.unrealized_pnl_percent = _round_paise((p.unrealized_pnl / cb) * 100.0)
-        else:
-            p.unrealized_pnl_percent = 0.0
-        total_mv = _round_paise(total_mv + p.market_value)
-        total_unreal = _round_paise(total_unreal + p.unrealized_pnl)
-
-    portfolio._cached_market_value = total_mv
-    portfolio._cached_unrealized = total_unreal
-    portfolio.unrealized_pnl = total_unreal
-
-    equity = portfolio.total_equity()
+    equity = _round_paise(portfolio.cash_balance + total_mv)
 
     return {
         "portfolio": {
@@ -86,8 +99,9 @@ async def get_portfolio(db: AsyncSession, create=True):
             "initial_capital": portfolio.initial_capital,
             "current_capital": portfolio.current_capital,
             "cash_balance": portfolio.cash_balance,
-            "unrealized_pnl": portfolio.unrealized_pnl,
+            "unrealized_pnl": total_unreal,
             "realized_pnl": portfolio.realized_pnl,
+            "holdings_value": total_mv,
             "total_entry_costs": portfolio.total_entry_costs,
             "total_exit_costs": portfolio.total_exit_costs,
             "total_trades": portfolio.total_trades,
@@ -106,17 +120,47 @@ async def get_portfolio(db: AsyncSession, create=True):
                 "average_price": p.average_price,
                 "entry_transaction_cost": p.entry_transaction_cost,
                 "cost_basis": p.cost_basis(),
-                "current_price": p.current_price,
-                "market_value": p.market_value,
-                "unrealized_pnl": p.unrealized_pnl,
-                "unrealized_pnl_percent": p.unrealized_pnl_percent,
+                **position_values[p.id],
                 "valuation_timestamp": marks.get(p.id),
                 "valuation_stale": p.id not in marks,
             }
             for p in positions
         ],
         "total_equity": equity,
+        "valuation": {"status": status, "source": source, "as_of": valuation_at,
+                      "stale": status in ('stale', 'market_closed'), "market_open": is_open},
     }
+
+
+async def _matching_nse_valuation(db, portfolio, positions):
+    """Use observed totals only if they still describe this book, not an earlier position set."""
+    from app.api.performance import Valuation, cents
+
+    row = await db.scalar(select(Valuation).where(
+        Valuation.market == 'nse', Valuation.portfolio_id == portfolio.id,
+    ).order_by(Valuation.observed_at.desc()).limit(1))
+    if row is None:
+        return None
+    if (row.cash, row.initial, row.realized) != tuple(cents(v) for v in (
+        portfolio.cash_balance, portfolio.initial_capital, portfolio.realized_pnl,
+    )):
+        return None
+    # The journal timestamp is bucketed to a whole second. A ledger mutation in
+    # that same second is ambiguous, so do not serve the snapshot in that case.
+    last_trade = await db.scalar(select(Trade.filled_at).where(
+        Trade.portfolio_id == portfolio.id,
+    ).order_by(Trade.filled_at.desc()).limit(1))
+    changes = [portfolio.created_at, portfolio.updated_at, last_trade]
+    changes.extend(stamp for p in positions for stamp in (p.opened_at, p.updated_at))
+    if any(stamp is not None and (stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)).timestamp()
+           >= row.observed_at for stamp in changes):
+        return None
+    # Check the position cost basis at the same paise precision as the journal.
+    basis = sum(cents(p.cost_basis()) for p in positions)
+    if (row.equity - row.initial != row.realized + row.unrealized
+            or row.equity - row.cash != basis + row.unrealized):
+        return None
+    return row
 
 
 @router.get("/reset")
