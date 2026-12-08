@@ -218,13 +218,14 @@ class UpstoxClient:
         always return results indexed by the caller's yfinance-style
         symbol (RELIANCE.NS, etc.).
         """
-        if not self._api_client:
-            if not await self.initialize():
-                return {}
+        result = {}
+        for offset in range(0, len(symbols), 50):
+            batch = symbols[offset:offset + 50]
+            result.update(await self.get_quotes_by_key(
+                {s: nse_symbol_to_instrument_key(s) for s in batch}, operational=True))
+        return result
 
-        return await self.get_quotes_by_key({s: nse_symbol_to_instrument_key(s) for s in symbols})
-
-    async def get_quotes_by_key(self, instruments: Dict[str, str]) -> Dict[str, Any]:
+    async def get_quotes_by_key(self, instruments: Dict[str, str], *, operational=False) -> Dict[str, Any]:
         """Read-only quote batch keyed by official instrument tokens. Max 50 per request."""
         if not instruments or len(instruments) > 50:
             return {}
@@ -282,14 +283,14 @@ class UpstoxClient:
                         "low": ohlc.get("low") if ohlc else None,
                         "close": ohlc.get("close") if ohlc else None,
                     }
-                if result:
+                if result and operational:
                     self._last_data_update = datetime.now(timezone.utc)
                 return result
             else:
                 logger.warning("V3 quote API error: %s", data.get("errors"))
         except Exception as e:
             status = getattr(e, 'status', None)
-            if status in (401, 403, '401', '403'):
+            if operational and status in (401, 403, '401', '403'):
                 self.auth_valid = False
             logger.warning('Upstox quote request failed (%s, HTTP %s)', type(e).__name__, status)
         return {}

@@ -9,6 +9,34 @@ from app.data import market_stream
 from app.data.upstox_provider import NSE_SYMBOL_MAP, UpstoxClient
 
 
+@pytest.mark.asyncio
+async def test_broad_quote_batch_does_not_refresh_operational_feed(monkeypatch):
+    import upstox_client
+
+    key = 'NSE_EQ|INE123'
+    client = UpstoxClient()
+    client._api_client = object()
+    client.auth_valid = True
+
+    class Quotes:
+        def __init__(self, _):
+            pass
+
+        def get_full_market_quote_v3(self, **kwargs):
+            assert kwargs['instrument_key'] == key
+            return {'status': 'success', 'data': {'NSE_EQ:TEST': {
+                'instrument_token': key, 'last_price': 100,
+                'depth': {'buy': [{'price': 99, 'quantity': 25}],
+                          'sell': [{'price': 101, 'quantity': 30}]}}}}
+
+    monkeypatch.setattr(upstox_client, 'MarketQuoteV3Api', Quotes)
+    quote = (await client.get_quotes_by_key({'TEST.NS': key}))['TEST.NS']
+    assert (quote['bid'], quote['ask'], quote['bid_qty']) == (99, 101, 25)
+    assert client._last_data_update is None
+    assert await client.get_quotes_by_key({'TEST.NS': key}, operational=True)
+    assert client._last_data_update is not None
+
+
 @pytest.fixture
 def fake_feed(monkeypatch):
     import upstox_client.feeder
