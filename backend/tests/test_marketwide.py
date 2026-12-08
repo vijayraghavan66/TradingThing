@@ -30,6 +30,8 @@ def test_freshness_depth_and_rank_gate():
     s.ingest('crypto', 'THIN/USD', now, 100, 2e6, 99.99, 100.01, 1, now=now)
     s.screen('crypto', now=now)
     state = s.status()['crypto']
+    assert s.fresh_marks('crypto', now)['BTC/USD'] == (129.99, now)
+    assert 'BTC/USD' not in s.fresh_marks('crypto', now+61)
     assert state['observed_symbols'] == 2
     assert state['latest']['evaluated']['momentum'] == 1
     assert state['latest']['rankings']['momentum'][0]['buffered_net'] > 0

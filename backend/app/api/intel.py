@@ -124,19 +124,28 @@ async def configure_shadow(name: str, config: ShadowConfig):
 
 
 def snapshot():
+    from app.intel.marketwide import PROFILE, scanner
+
     b = book()
     rows = []
+    now = time.time()
+    broad_status = scanner.status()
     for market in ('nse', 'crypto'):
         runner = _runners.get(market)
+        broad_marks = scanner.fresh_marks(market, now)
+        legacy_marks = dict(runner.marks) if runner else {}
         for name, profile, strategy, enabled in b.configurations(market):
-            marks = dict(runner.marks) if runner else {}
+            broad = name.startswith('marketwide-')
+            marks = broad_marks if broad else legacy_marks
             prices = {s: v[0] for s, v in marks.items()}
-            now = time.time()
             with b.lock:
                 positions = b.open_positions(name)
-                rows.append(dict(b.summary(name, prices), profile=profile, strategy=strategy, enabled=bool(enabled),
-                                 accepted_events=runner.events if runner else 0,
-                                 stale_positions=[s for s in positions if s not in marks or now - marks[s][1] > 60],
-                                 decisions=b.decisions(name),
-                                 fills=b.fills(name)))
+                stale = [s for s in positions if s not in marks or not -2 <= now - marks[s][1] <= 60]
+                summary = b.summary(name, prices)
+                rows.append(dict(summary, profile=PROFILE if broad else profile,
+                                 strategy=name.rsplit('-', 1)[-1] if broad else strategy,
+                                 enabled=broad_status[market]['experimental_execution'] if broad else bool(enabled),
+                                 accepted_events=(broad_status[market]['totals'].get('accepted', 0) if broad else runner.events if runner else 0),
+                                 stale_positions=stale, valuation_status='estimated' if stale else 'observed',
+                                 decisions=b.decisions(name), fills=b.fills(name)))
     return rows

@@ -127,6 +127,12 @@ class Scanner:
             self.coverage[market].add(symbol)
             counts['accepted'] += 1
 
+    def fresh_marks(self, market, now=None):
+        now = time.time() if now is None else now
+        with self.lock:
+            return {symbol: (row.bid, row.epoch) for symbol, row in self.rows[market].items()
+                    if row.bid > 0 and -2 <= now - row.epoch <= 60}
+
     def status(self):
         with self.lock:
             now = time.time()
