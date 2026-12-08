@@ -16,6 +16,7 @@ from app.api.crypto import read_crypto_portfolio
 router = APIRouter()
 logger = get_logger(__name__)
 INTERVAL = 300
+valuation_status = {}
 RETENTION = 90 * 86400
 
 
@@ -40,14 +41,16 @@ async def capture(market, now=None):
     now = int(datetime.now(timezone.utc).timestamp()) if now is None else now
     async with AsyncSessionLocal() as db:
         data = await (get_portfolio(db, create=False) if market == 'nse' else read_crypto_portfolio(db, create=False))
-    if not data or any(p.get('valuation_stale', True) for p in data['positions']):
-        return False
-    if data.get('valuation', {}).get('source') == 'valuation_journal':
+    stale = [p.get('symbol', 'unknown') for p in data['positions'] if p.get('valuation_stale', True)] if data else []
+    source = data.get('valuation', {}).get('source') if data else None
+    if not data or stale or source == 'valuation_journal':
+        valuation_status[market] = dict(at=now, result='no_portfolio' if not data else 'stale_marks', stale_symbols=stale, source=source)
         return False
     p = data['portfolio']
     equity, cash, initial, realized, unrealized = [cents(p[k]) for k in ('total_equity', 'cash_balance', 'initial_capital', 'realized_pnl', 'unrealized_pnl')]
     holdings = sum(cents(row['market_value']) for row in data['positions'])
     if equity != cash + holdings or equity - initial != realized + unrealized:
+        valuation_status[market] = dict(at=now, result='accounting_mismatch')
         logger.warning('%s valuation skipped: accounting did not reconcile', market)
         return False
     async with AsyncSessionLocal() as db:
@@ -55,17 +58,30 @@ async def capture(market, now=None):
                          dict(m=market, b=now // INTERVAL, p=p['id'], t=now, e=equity, c=cash, r=realized, u=unrealized, i=initial))
         await db.execute(delete(Valuation).where(Valuation.market == market, Valuation.observed_at < now - RETENTION))
         await db.commit()
+    valuation_status[market] = dict(at=now, result='reconciled', source=source)
     return True
 
 
-async def sample_valuations():
+async def _sample_market(market):
     while True:
-        for market in ('nse', 'crypto'):
-            try:
+        try:
+            async with asyncio.timeout(25):
                 await capture(market)
-            except Exception:
-                logger.exception('%s portfolio snapshot failed', market)
+        except Exception:
+            valuation_status[market] = dict(at=int(datetime.now(timezone.utc).timestamp()), result='capture_failed')
+            logger.exception('%s portfolio snapshot failed', market)
         await asyncio.sleep(INTERVAL)
+
+
+async def sample_valuations():
+    async with asyncio.TaskGroup() as workers:
+        for market in ('nse', 'crypto'):
+            workers.create_task(_sample_market(market))
+
+
+@router.get('/journal/status')
+async def journal_status():
+    return dict(valuation_status)
 
 
 @router.get('/{market}')

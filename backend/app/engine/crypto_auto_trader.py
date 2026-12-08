@@ -16,6 +16,7 @@ Stale-data and risk controls are enforced per-symbol (not per-market).
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -72,6 +73,7 @@ class CryptoAutoTrader:
         self.scan_count: int = 0
         self.last_scan: Optional[datetime] = None
         self.trades_placed: int = 0
+        self.decisions = Counter()
         self.start_time: Optional[datetime] = None
 
     # ---- control -----------------------------------------------------------
@@ -154,6 +156,7 @@ class CryptoAutoTrader:
                 await kraken_client.get_quotes(CRYPTO_SCAN_SYMBOLS)
             quotes = await kraken_client.get_quotes(CRYPTO_SCAN_SYMBOLS)
             if not quotes:
+                self.decisions['no_quotes'] += 1
                 logger.warning("Crypto — no quotes, skipping scan")
                 return
 
@@ -171,10 +174,12 @@ class CryptoAutoTrader:
             for sym in CRYPTO_SCAN_SYMBOLS:
                 cur = prices.get(sym)
                 if cur is None or cur <= 0:
+                    self.decisions['missing_price'] += 1
                     continue
 
                 df = await kraken_client.get_historical(sym, start_date, now, interval=60)
                 if df.empty or len(df) < 30:
+                    self.decisions['insufficient_history'] += 1
                     continue
 
                 sym_signals: List[Dict] = []
@@ -287,6 +292,8 @@ class CryptoAutoTrader:
                                      ai.get("signal_type", "hold"), pub_confidence, ai.get("reasoning", ""))
 
             # ---- Step 3: ensemble voting & trade ----
+            self.decisions['held_without_signal'] += len(position_symbols - all_signals.keys())
+            self.decisions['unheld_without_signal'] += len(set(CRYPTO_SCAN_SYMBOLS) - position_symbols - all_signals.keys())
             for sym, signals in all_signals.items():
                 buy_votes = sum(1 for s in signals if s["signal"] == SignalType.BUY)
                 sell_votes = sum(1 for s in signals if s["signal"] == SignalType.SELL)
@@ -299,17 +306,22 @@ class CryptoAutoTrader:
                     if sell_votes > buy_votes and avg_conf >= CRYPTO_MIN_CONFIDENCE:
                         await self._execute_sell(db, portfolio_id, sym)
                         position_symbols = set(await db.scalars(position_query))
-                elif len(position_symbols) < CRYPTO_MAX_POSITIONS:
-                    if buy_votes > sell_votes and avg_conf >= CRYPTO_MIN_CONFIDENCE:
-                        price = prices.get(sym, 0)
-                        # Per-symbol freshness check — must have a tick for this symbol
-                        if kraken_client.is_symbol_stale(sym, CRYPTO_MAX_STALE_S):
-                            logger.debug("Reject %s BUY — symbol data stale", sym)
-                            continue
-                        if price > 0:
-                            if await self._execute_buy(db, portfolio_id, sym, price):
-                                self.trades_placed += 1
-                            position_symbols = set(await db.scalars(position_query))
+                    else:
+                        self.decisions['no_sell_consensus'] += 1
+                elif buy_votes <= sell_votes or avg_conf < CRYPTO_MIN_CONFIDENCE:
+                    self.decisions['no_buy_consensus'] += 1
+                elif len(position_symbols) >= CRYPTO_MAX_POSITIONS:
+                    self.decisions['max_positions'] += 1
+                elif kraken_client.is_symbol_stale(sym, CRYPTO_MAX_STALE_S):
+                    self.decisions['stale_quote'] += 1
+                elif prices.get(sym, 0) <= 0:
+                    self.decisions['invalid_price'] += 1
+                else:
+                    if await self._execute_buy(db, portfolio_id, sym, prices[sym]):
+                        self.trades_placed += 1
+                    else:
+                        self.decisions['buy_not_filled'] += 1
+                    position_symbols = set(await db.scalars(position_query))
 
     # ---- buy / sell --------------------------------------------------------
 

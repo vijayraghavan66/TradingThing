@@ -75,10 +75,16 @@ class ShadowBook:
             fee = q(qty * fp * fr); cost = qty * fp + fee
             if cost > cash: return "rejected:insufficient_cash"
             pr = PROFILES[profile]
+            take = D(str(1 + pr['take_pct']))
+            if name.startswith('marketwide-'):
+                # The trigger is a bid; entry is already a slipped ask. Include both fees
+                # and sell slippage, then set the profile target on NET capital return.
+                slip = D(str(COSTS[market]['slip_side']))
+                take *= (1 + fr) / ((1 - fr) * (1 - slip))
             self.db.execute("begin immediate")
             try:
                 self.db.execute("update portfolios set cash=?,fees=? where name=?", (str(q(cash - cost)), str(fees + fee), name))
-                self.db.execute("insert into positions values(?,?,?,?,?,?,?,?,?)", (name, sig.symbol, str(qty), str(fp), str(fee), now, str(q(fp * D(str(1 - pr['stop_pct'])))), str(q(fp * D(str(1 + pr['take_pct'])))), str(fp)))
+                self.db.execute("insert into positions values(?,?,?,?,?,?,?,?,?)", (name, sig.symbol, str(qty), str(fp), str(fee), now, str(q(fp * D(str(1 - pr['stop_pct'])))), str((fp * take).quantize(Q, rounding='ROUND_UP')), str(fp)))
                 self.db.execute("insert into fills(name,symbol,side,qty,price,fee,pnl,reason,ts,key) values(?,?,?,?,?,?,?,?,?,?)", (name, sig.symbol, "BUY", str(qty), str(fp), str(fee), None, sig.strategy, now, key))
                 self.db.execute("commit")
             except Exception: self.db.execute("rollback"); raise
