@@ -2,7 +2,7 @@
 const byId = (id) => document.getElementById(id);
 async function show(id, path, options) {
   try {
-    const response = await fetch(path, options);
+    const response = await fetch('/execution' + path, options);
     const data = await response.json();
     const detail = JSON.stringify(data, null, 2);
     const status = {
@@ -26,6 +26,55 @@ byId('audit').onclick = () => show('events', '/api/sandbox/audit');
 byId('pause').onclick = () => show('events', '/api/sandbox/pause', {
   method: 'POST', headers: {'X-PaperTrade-Action': 'sandbox'},
 });
+byId('reconcile').onclick = () => show('checks', '/api/reconciliation');
+byId('readiness').onclick = () => show('checks', '/api/readiness');
+byId('proposals').onclick = () => show('checks', '/api/proposals');
+const reviewButton = byId('record-review');
+const reviewForm = byId('review');
+let currentDraft = null;
+let revision = 0;
+function invalidateDraft() {
+  revision += 1;
+  currentDraft = null;
+  reviewButton.disabled = true;
+}
+reviewForm.addEventListener('input', invalidateDraft);
+async function reviewRequest(path, body) {
+  const response = await fetch('/execution' + path, {method: 'POST', headers: {
+    'Content-Type': 'application/json', 'X-PaperTrade-Action': 'review-only',
+  }, body: JSON.stringify(body)});
+  return response.json();
+}
+reviewForm.onsubmit = async (event) => {
+  event.preventDefault();
+  invalidateDraft();
+  const submittedRevision = revision;
+  const order = Object.fromEntries(new FormData(reviewForm));
+  Object.assign(order, {quantity: Number(order.quantity), transaction_type: 'BUY', order_type: 'LIMIT'});
+  try {
+    const result = await reviewRequest('/api/review/draft', order);
+    if (submittedRevision !== revision) return;
+    byId('review-status').textContent = JSON.stringify(result, null, 2);
+    if (result.draft?.state === 'draft_not_authorized') {
+      currentDraft = result.draft;
+      reviewButton.disabled = false;
+    }
+  } catch {
+    if (submittedRevision === revision) byId('review-status').textContent = 'Review unavailable. No live order was sent.';
+  }
+};
+reviewButton.onclick = async () => {
+  if (!currentDraft) return;
+  const {intent_id, digest} = currentDraft;
+  invalidateDraft();
+  const submittedRevision = revision;
+  try {
+    const result = await reviewRequest('/api/review/record', {intent_id, digest});
+    if (submittedRevision === revision) byId('review-status').textContent = JSON.stringify(result, null, 2);
+  } catch {
+    if (submittedRevision === revision) byId('review-status').textContent = 'Review receipt unavailable. No live order was sent.';
+  }
+};
 byId('ticket').onsubmit = async (event) => {
   event.preventDefault();
   const button = event.submitter;

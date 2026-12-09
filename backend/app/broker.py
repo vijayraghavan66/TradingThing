@@ -1,5 +1,8 @@
 """Fixed Upstox destinations. This release deliberately ships no live order transport."""
+from datetime import datetime, time, timedelta
 from enum import Enum
+import json
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -18,7 +21,8 @@ class BrokerError(Exception):
 
 class Keychain:
     SERVICE = 'TradingThing.PaperTrade2'
-    NAMES = frozenset({'owner-password', 'sandbox-token', 'account-token', 'oauth-client-secret'})
+    NAMES = frozenset({'owner-password', 'sandbox-token', 'account-token', 'oauth-client-secret',
+                       'oauth-client-id', 'account-session'})
 
     def __init__(self):
         # Select macOS explicitly; never fall back to a plaintext backend.
@@ -42,6 +46,8 @@ class Upstox:
     READ = {
         'profile': '/v2/user/profile',
         'funds': '/v2/user/get-funds-and-margin',
+        'cash': '/v3/user/get-funds-and-margin',
+        'static_ips': '/v2/user/ip',
         'holdings': '/v2/portfolio/long-term-holdings',
         'positions': '/v2/portfolio/short-term-positions',
         'orders': '/v2/order/retrieve-all',
@@ -57,8 +63,10 @@ class Upstox:
         self.credentials = credentials
         self.transport = transport
 
-    def _request(self, method, url, *, token=None, mutation=False, **kwargs):
+    def _request(self, method, url, *, token=None, mutation=False, api_version=None, **kwargs):
         headers = {'Accept': 'application/json'}
+        if api_version:
+            headers['Api-Version'] = api_version
         if token:
             headers['Authorization'] = f'Bearer {token}'
         try:
@@ -82,13 +90,35 @@ class Upstox:
             raise BrokerError('unconfirmed_broker_response', uncertain=mutation)
         return body['data']
 
+    def account_status(self):
+        token, expires = self._account_session()
+        return {'configured': bool(token), 'scheduled_expiry': expires.isoformat() if expires else None,
+                'reauthorization_due': bool(expires and datetime.now(expires.tzinfo) >= expires)}
+
+    def _account_session(self):
+        raw = self.credentials.get('account-session')
+        if not raw:
+            return self.credentials.get('account-token'), None  # legacy read-only credential
+        try:
+            data = json.loads(raw)
+            expiry = datetime.fromisoformat(data['expires_at'])
+            token = data['token']
+            if expiry.utcoffset() is None or not isinstance(token, str) or not token:
+                raise ValueError
+            return token, expiry
+        except (KeyError, TypeError, ValueError):
+            raise BrokerError('invalid_account_session') from None
+
     def read_account(self, view):
         if view not in self.READ:
             raise BrokerError('unsupported_account_view')
-        token = self.credentials.get('account-token')
+        token, expiry = self._account_session()
         if not token:
             raise BrokerError('account_not_connected')
-        return self._request('GET', self.ACCOUNT + self.READ[view], token=token)
+        if expiry and datetime.now(expiry.tzinfo) >= expiry:
+            raise BrokerError('credential_expired_or_denied')
+        return self._request('GET', self.ACCOUNT + self.READ[view], token=token,
+                             api_version='3.0' if view == 'cash' else None)
 
     def sandbox_write(self, action, payload):
         if action not in self.WRITE:
@@ -125,4 +155,12 @@ class Upstox:
             raise BrokerError('oauth_exchange_failed') from None
         if not isinstance(token, str) or not token or any(c.isspace() for c in token):
             raise BrokerError('oauth_exchange_failed')
-        self.credentials.set('account-token', token)
+        self.credentials.set('account-session', json.dumps({
+            'token': token, 'expires_at': upstox_expiry(datetime.now(ZoneInfo('Asia/Kolkata'))).isoformat(),
+        }))
+
+
+def upstox_expiry(issued_at):
+    ist = issued_at.astimezone(ZoneInfo('Asia/Kolkata'))
+    cutoff = datetime.combine(ist.date(), time(3, 30), tzinfo=ist.tzinfo)
+    return cutoff if ist < cutoff else cutoff + timedelta(days=1)

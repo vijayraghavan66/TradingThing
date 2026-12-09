@@ -1,9 +1,6 @@
 import type { Metadata } from 'next'
-import { Inter } from 'next/font/google'
 import './globals.css'
 import { Providers } from '@/components/providers'
-
-const inter = Inter({ subsets: ['latin'] })
 
 export const metadata: Metadata = {
   title: 'Paper Trading Platform',
@@ -18,7 +15,12 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" suppressHydrationWarning>
-      <body className={inter.className}>
+      <body>
+        <nav aria-label="Execution modes" className="px-4 py-2 text-sm">
+          <a href="/">Paper · Virtual funds</a>{'  |  '}
+          <a href="/execution/console#sandbox">Sandbox</a>{'  |  '}
+          <a href="/execution/console#live">Live · Read only</a>
+        </nav>
         <Providers>{children}</Providers>
       </body>
     </html>

@@ -19,7 +19,7 @@ PAYLOAD = dict(instrument_token='NSE_EQ|INE002A01018', transaction_type='BUY',
 class Secrets:
     def get(self, name):
         return {'owner-password': OWNER[1], 'sandbox-token': 'sandbox-fixture',
-                'account-token': 'read-fixture'}[name]
+                'account-token': 'read-fixture'}.get(name)
 
 
 def build(tmp_path, handler):

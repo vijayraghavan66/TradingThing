@@ -9,6 +9,7 @@
     <string>--port</string><string>8012</string><string>--no-access-log</string><string>--no-proxy-headers</string>
   </array>
   <key>WorkingDirectory</key><string>__BACKEND__</string>
+  <!-- Optional environment variable: PAPERTRADE_NSE_LEARNING, an absolute read-only data source. -->
   <key>StandardOutPath</key><string>__STATE__/service.log</string>
   <key>StandardErrorPath</key><string>__STATE__/service.log</string>
   <key>RunAtLoad</key><true/>
