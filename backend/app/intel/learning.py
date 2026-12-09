@@ -59,7 +59,7 @@ def store(rows, now, *, home=None):
     with closing(connect(home or HOME)) as db, db:
         db.executemany('insert or ignore into bars values(?,?,?,?,?,?,?,?,?)', rows)
         db.execute('delete from bars where ts < ?', (now - 180 * 86400,))
-        db.execute('delete from predictions where ts < ?', (now - 180 * 86400,))
+        # Preserve forecast/version history independently of raw candle retention.
 
 
 def latest_candle(market, symbol):
@@ -101,7 +101,8 @@ SCHEDULE = {'evaluate': 3600, 'train': 86400, 'compare': 7 * 86400}
 
 
 def interval(kind):
-    return max(60, int(os.getenv(f'PAPERTRADE_LEARN_{kind.upper()}_SECONDS', SCHEDULE[kind])))
+    default = 300 if kind == 'evaluate' and os.getenv('PAPERTRADE_MODEL_PAPER') == '1' else SCHEDULE[kind]
+    return max(60, int(os.getenv(f'PAPERTRADE_LEARN_{kind.upper()}_SECONDS', default)))
 
 
 def state():

@@ -31,11 +31,13 @@ async def learning_status():
 
 @router.get("/models")
 async def models():
+    from app.intel.marketwide import scanner
+    status = 'experimental-paper-enabled' if scanner.model_entries else 'experimental-paper-disabled'
     return {"models": [
         {"name": "deterministic", "status": "experimental", "note": "unvalidated forward"},
-        {"name": "lightgbm", "status": "experimental-not-deployed", "note": "no net edge in walk-forward (ml/research.py)", "infer_ms_p50": 0.2, "benchmark_scope": "historical standalone benchmark"},
-        {"name": "catboost", "status": "experimental-not-deployed", "note": "no net edge in walk-forward"},
-        {"name": "kronos-mlx", "status": "experimental-not-deployed", "note": "M5 12-bar inference only; no forward-performance validation", "mini_warm_p50_ms": 25.16, "small_warm_p50_ms": 41.29}]}
+        {"name": "lightgbm", "status": status, "note": "Isolated Kraken forward experiment; no operational promotion"},
+        {"name": "catboost", "status": status, "note": "Isolated Kraken forward experiment; no operational promotion"},
+        {"name": "kronos-mlx", "status": status, "note": "Fixed Kronos Mini, BTC/USD hourly; requires cached MLX runtime"}]}
 
 @router.get("/shadow")
 async def shadow(): 
@@ -85,6 +87,15 @@ async def start_shadow():
     ensure_nse_poller(SCAN_SYMBOLS)
     _tasks.append(asyncio.create_task(_maintain_kraken(kraken_client, DISPLAY_SYMBOLS)))
     _tasks.extend(scanner.start(book()))
+
+
+@router.get('/model-paper')
+async def model_paper_status(after: int | None = None):
+    from app.intel.marketwide import scanner
+    if scanner.model_paper is None:
+        return {'paper_only': True, 'entries_enabled': False, 'state': 'not_initialized'}
+    result = await asyncio.to_thread(scanner.model_paper.report, scanner.model_quotes(), time.time(), after)
+    return dict(result, entries_enabled=scanner.model_entries)
 
 
 @router.get('/marketwide/decisions/{market}')

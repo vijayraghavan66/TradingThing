@@ -1,7 +1,7 @@
 """Offline-only candidate worker; input and output are in the research directory.
 
-Fixed five-minute features and a 30-minute target. Neither predictions nor
-artifacts are consumed by an execution engine. Scores are not probabilities.
+Fixed five-minute features and a 30-minute target. The paper-only subscriber
+reads immutable publication snapshots. Scores are not probabilities.
 """
 import json
 import os
@@ -129,13 +129,25 @@ def train(db, home, market, data):
     return trained
 
 
+def init_publications(db):
+    db.execute('''create table if not exists paper_publications(id integer primary key autoincrement,
+        model text not null, version text not null, symbol text not null, feature_ts integer not null,
+        published real not null, expires real not null, anchor real not null, expected real not null,
+        unique(version,symbol,feature_ts))''')
+
+
 def save_prediction(db, version, market, symbol, ts, target, predicted, cost):
     if not np.isfinite(predicted):
         return
     decision = 'BUY' if predicted > cost else 'SELL' if predicted < -cost else 'HOLD'
     reason = f'Forecast {predicted:.4%} versus modeled round-trip friction {cost:.4%}; research only'
-    db.execute('insert or ignore into predictions values(?,?,?,?,?,?,?,?,null)',
-               (version,market,symbol,ts,target,float(predicted),decision,reason))
+    inserted = db.execute('insert or ignore into predictions values(?,?,?,?,?,?,?,?,null)',
+                          (version,market,symbol,ts,target,float(predicted),decision,reason))
+    if inserted.rowcount and market == 'crypto':
+        db.execute('''insert into paper_publications(model,version,symbol,feature_ts,published,expires,anchor,expected)
+            select v.model,v.version,b.symbol,b.ts,?, ?,b.c,? from versions v, bars b
+            where v.version=? and b.market=? and b.symbol=? and b.ts=? and b.c>0''',
+                   (time.time(),target+STEP,float(predicted),version,market,symbol,ts))
 
 
 def predict(db, home, market, data):
@@ -169,7 +181,6 @@ def predict(db, home, market, data):
 
 def kronos(db):
     """Fixed Mini challenger; only genuine completed Kraken hourly context, no fine-tune."""
-    from kronos_mlx import Kronos, KronosPredictor, KronosTokenizer
     raw = pd.read_sql_query("select ts,o,h,l,c,v from bars where market='crypto' and symbol='BTC/USD' order by ts desc limit 864", db)
     if raw.empty:
         return
@@ -179,8 +190,9 @@ def kronos(db):
     if len(hourly) < 48 or (hourly.index[-1]-hourly.index[0]).total_seconds() != 47*3600:
         return
     t = int(hourly.index[-1].timestamp()) + 3600 - STEP
-    if t + 3600 + STEP <= time.time() or db.execute("select 1 from predictions where version='kronos-mini-fixed-1' and ts=?",(t,)).fetchone():
+    if not 0 <= time.time() - (t + STEP) <= 900 or db.execute("select 1 from predictions where version='kronos-mini-fixed-1' and ts=?",(t,)).fetchone():
         return
+    from kronos_mlx import Kronos, KronosPredictor, KronosTokenizer
     m = KronosPredictor(Kronos.from_pretrained('NeoQuasar/Kronos-mini'),
                        KronosTokenizer.from_pretrained('NeoQuasar/Kronos-Tokenizer-2k'), max_context=128)
     start = time.perf_counter()
@@ -212,7 +224,7 @@ def compare(db, home):
                    persistence_mae=persistence, direction_accuracy=direction)
         # Forecasts alone are not evidence of a simulated fill or live P&L.
         out['live_return'] = None
-        out['live_return_note'] = 'Forecast error only: live execution outcomes exist in isolated shadow books, not this model registry.'
+        out['live_return_note'] = 'Forecast error only; see /api/intel/model-paper for version-attributed simulated execution.'
         forward.append(out)
     data = dict(observed_at=int(time.time()), champion='existing operational strategies (unchanged)',
                 forward=forward, promotion='disabled; no automatic operational or experimental promotion')
@@ -234,6 +246,7 @@ if __name__ == '__main__':
     except BlockingIOError:
         sys.exit(11)
     with sqlite3.connect(home/'learning.db', timeout=15) as db:
+        init_publications(db)
         if kind == 'train':
             if not sum(train(db, home, market, panel(db, market)) for market in ('crypto','nse')):
                 sys.exit(10)

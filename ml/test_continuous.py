@@ -4,7 +4,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from continuous import FEATURES, panel, settle, split
+from continuous import FEATURES, init_publications, panel, save_prediction, settle, split
 
 
 def test_purge_and_next_holdout_do_not_reuse_old_test_origins():
@@ -31,3 +31,23 @@ def test_panel_does_not_label_across_gap_and_settlement_requires_exact_target():
         values = db.execute('select actual from predictions order by target').fetchall()
         assert values[0][0] is None
         assert abs(values[1][0] - (142/136-1)) < 1e-12
+
+
+def test_publication_is_forward_only_and_immutable():
+    with sqlite3.connect(':memory:') as db:
+        db.execute('create table versions(version,model)')
+        db.execute('create table bars(market,symbol,ts,c)')
+        db.execute('''create table predictions(version,market,symbol,ts,target,expected,decision,rationale,actual,
+                    unique(version,symbol,ts))''')
+        db.execute("insert into versions values('v1','lightgbm')")
+        db.execute("insert into bars values('crypto','BTC/USD',300,100)")
+        db.execute("insert into predictions values('v1','crypto','BTC/USD',0,1800,.03,'BUY','historical',null)")
+        init_publications(db)
+        start = time.time()
+        save_prediction(db,'v1','crypto','BTC/USD',300,2100,.02,.009)
+        db.execute('update bars set c=200')
+        save_prediction(db,'v1','crypto','BTC/USD',300,2100,.05,.009)
+        model,feature,published,target,anchor,edge = db.execute('''select model,feature_ts,published,expires,anchor,expected
+            from paper_publications''').fetchone()
+        assert (model,feature,target,anchor,edge)==('lightgbm',300,2400,100,.02)
+        assert start <= published <= time.time()

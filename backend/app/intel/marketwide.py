@@ -98,6 +98,8 @@ class Scanner:
         self.execution = False
         self.rotation_execution = False
         self.model_rows = []
+        self.model_paper = None
+        self.model_entries = False
         self.last_recorded = {'nse': -1, 'crypto': -1}
         self.history = {'crypto': {}, 'nse': {}}
         self.instruments = {'crypto': {}, 'nse': {}}
@@ -112,9 +114,35 @@ class Scanner:
             book.create(f'marketwide-nse-v2-rotation-{limit}', 'nse', CAPITAL)
         for strategy in STRATEGIES:
             book.create(f'marketwide-crypto-v1-{strategy}', 'crypto', '1000')
-        return [asyncio.create_task(self.crypto(), name='marketwide-kraken'),
-                asyncio.create_task(self.nse(), name='marketwide-upstox'),
-                asyncio.create_task(self.bootstrap(), name='marketwide-history')]
+        from app.intel.learning import HOME
+        from app.intel.model_paper import ModelPaper
+        self.model_entries = os.environ.get('PAPERTRADE_MODEL_PAPER') == '1'
+        path = HOME / 'model_paper.sqlite3'
+        if self.model_entries or path.is_file():
+            HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.model_paper = ModelPaper(path, HOME / 'learning.db')
+        tasks = [asyncio.create_task(self.crypto(), name='marketwide-kraken'),
+                 asyncio.create_task(self.nse(), name='marketwide-upstox'),
+                 asyncio.create_task(self.bootstrap(), name='marketwide-history')]
+        if self.model_paper is not None:
+            tasks.append(asyncio.create_task(self.run_model_paper(), name='model-paper'))
+        return tasks
+
+    def model_quotes(self):
+        with self.lock:
+            # A value snapshot: reconnect invalidation must not mutate it in place.
+            return {s: Observations(q.epoch,q.price,q.turnover,q.bid,q.ask,q.depth)
+                    for s,q in self.rows['crypto'].items()}
+
+    async def run_model_paper(self):
+        def step():
+            self.model_paper.step(self.model_quotes(), time.time(), entries=self.model_entries)
+        while True:
+            try:
+                await asyncio.to_thread(step)
+            except Exception:
+                log.exception('Model paper cycle failed; will retry')
+            await asyncio.sleep(5)
 
     def ingest(self, market, symbol, epoch, price, turnover, bid=0, ask=0, depth=0, now=None):
         now = time.time() if now is None else now
@@ -385,6 +413,10 @@ class Scanner:
                 for strategy in STRATEGIES:
                     with self.book.lock:
                         held.update(self.book.open_positions(f'marketwide-crypto-v1-{strategy}'))
+                if self.model_paper is not None:
+                    from app.data.kraken_provider import DISPLAY_SYMBOLS
+                    held.update(await asyncio.to_thread(self.model_paper.held))
+                    held.update(DISPLAY_SYMBOLS)  # existing learning universe
                 subscribed = set(symbols) | held
                 if not subscribed:
                     raise ValueError('No eligible Kraken instruments')
@@ -431,6 +463,8 @@ class Scanner:
             except Exception as exc:
                 with self.lock:
                     self.metrics['crypto']['worker_errors'] += 1
+                    for row in self.rows['crypto'].values():
+                        row.epoch = 0
                 log.warning('Broad Kraken feed unavailable (%s); retry in 30s', type(exc).__name__)
                 await asyncio.sleep(30)
 
