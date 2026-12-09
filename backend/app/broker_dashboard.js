@@ -4,8 +4,18 @@ async function show(id, path, options) {
   try {
     const response = await fetch(path, options);
     const data = await response.json();
-    byId(id).textContent = JSON.stringify(data, null, 2);
-    return response.ok && !['unknown', 'dispatching'].includes(data.state);
+    const detail = JSON.stringify(data, null, 2);
+    const status = {
+      acknowledged: 'Sandbox broker acknowledged the request. This does not confirm a fill or final order status.',
+      rejected: 'Sandbox request rejected. Review the reason below.',
+      unknown: 'Sandbox outcome unknown. Review the audit before sending another request.',
+      dispatching: 'Sandbox outcome pending. Review the audit before sending another request.',
+    };
+    const summary = id === 'result' && Object.hasOwn(status, data.state) ? status[data.state] : '';
+    byId(id).textContent = summary ? `${summary}\n\n${detail}` : detail;
+    return id === 'result'
+      ? response.ok && ['acknowledged', 'rejected'].includes(data.state)
+      : response.ok;
   } catch {
     byId(id).textContent = 'Response unavailable. Check the sandbox audit before issuing another order.';
     return false;
