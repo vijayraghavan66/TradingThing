@@ -18,7 +18,8 @@ from app.core.keychain import get_analytics_token
 from app.core.market_calendar import is_market_open
 
 IST = ZoneInfo('Asia/Kolkata')
-ETF = {'NIFTYBEES.NS': 'equity', 'GOLDBEES.NS': 'gold', 'SILVERBEES.NS': 'silver'}
+ETF = {'NIFTYBEES.NS': 'equity', 'GOLDBEES.NS': 'gold', 'SILVERBEES.NS': 'silver',
+       'BANKBEES.NS': 'sector_bank', 'ITBEES.NS': 'sector_it', 'PHARMABEES.NS': 'sector_pharma'}
 STEP = 300
 
 
@@ -93,7 +94,9 @@ class Collector:
         intraday = [s for s in self.cohort if opened and now - self.last_intraday.get(s, 0) >= STEP]
         # Upstox historical responses need not contain the current session. Interleave
         # backfill with live refresh, and refresh known/seeded names even during setup.
-        if backfill and (not intraday or self.counts['candles'] % 2 == 0):
+        # Keep the 50-name live pass below the freshness window even during
+        # backfill at the accelerated cadence; use spare slots off-session.
+        if backfill and (not intraday or self.counts['candles'] % 5 == 0):
             symbol = min(backfill, key=lambda s: self.last_poll.get(s, 0))
             self.last_poll[symbol] = now
             key = self.directory[symbol]
@@ -134,9 +137,15 @@ class Collector:
                 try:
                     self.tick(db, now, token)
                 except (httpx.HTTPError, sqlite3.OperationalError, ValueError, KeyError) as exc:
-                    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+                    response = getattr(exc, 'response', None)
+                    status = response.status_code if response is not None else None
                     self.counts['errors'] += 1
-                    self.cooldown = now + (300 if status == 429 else 60)
+                    delay = 300 if status == 429 else 60
+                    if status == 429:
+                        retry = response.headers.get('Retry-After', '')
+                        if retry.isascii() and retry.isdecimal() and len(retry) < 10:
+                            delay = max(delay, int(retry))
+                    self.cooldown = time.time() + delay
                     self.counts['rate_limited'] += int(status == 429)
                     print(f'Coverage iteration deferred: {type(exc).__name__} HTTP={status}', flush=True)
             self.last_ms = round((time.monotonic()-started)*1000, 1)
@@ -150,8 +159,8 @@ def main():
     p.add_argument('--tier', type=int, choices=(50, 100, 200), default=50)
     p.add_argument('--interval', type=float, default=12)
     args = p.parse_args()
-    if not 10 <= args.interval <= 60:
-        p.error('Use 10–60 seconds between requests; one request per iteration')
+    if not 4 <= args.interval <= 60:
+        p.error('Use 4–60 seconds between requests; one request per iteration')
     if not (args.home / 'service.lock').is_file() or not (args.home / 'learning.db').is_file():
         p.error('Use an existing NSE-only learning home')
     os.umask(0o077)

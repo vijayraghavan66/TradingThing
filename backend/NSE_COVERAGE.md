@@ -4,6 +4,12 @@
 
 Use a separate user LaunchAgent and the backend Python environment, with working directory `backend` and module arguments `-m app.intel.nse_coverage --home <existing-NSE-home> --tier 50`. Keep this home and its output private. A sampled daily quote sweep ranks candidates by session turnover and reserves space for representative equity, gold and silver ETFs only when they clear the same quote-time turnover, spread and displayed-depth filters. This is not a point-in-time historical universe reconstruction. The collector interleaves up to 28 calendar days of backfill with current-session refresh. There is only one request in flight, at most five requests/minute on the default interval, and a five-minute cooldown after HTTP 429. `coverage-status.json` separates the selected cohort, stored bars and their latest timestamps; `fresh` is a preliminary history metric, not a valid model context or executable quote.
 
+## Accelerated 50-name trial
+
+The existing collector can use `--interval 4`: no parallel requests, at most 15 requests/minute from this job, with a five-minute minimum cooldown after HTTP 429 and the numeric `Retry-After` honored if longer. Other Upstox workers share the account limits. Open-session collection prioritizes intraday updates, with at most one backfill per five iterations while refresh is due. Sector ETF representatives are still subject to the same spread, turnover and depth checks. Restart only the collector to change the interval; the portfolio services stay up.
+
+Use `ml/paper_live_snapshot.py` on the local model-paper ledger to report distinct recent forecast coverage, actual decision reasons, and historical executable-quote cost checks ranked by projected net return. A ranking of rejected checks is not a ranked book of eligible orders. See [the autonomous checklist](AUTONOMOUS_CHECKLIST.md) for forward acceptance status.
+
 ## Evidence and advancement gates
 
 - Read `status.json` for the live NSE worker and `ml/nse_forward_audit.py` for distinct durable forecast symbols, matched settled forecast errors versus zero-return, momentum and mean-reversion baselines, and version-attributed realized P&L. A zero realized P&L with no fills is not profitability. Kraken keeps its existing status endpoint.
