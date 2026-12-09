@@ -159,8 +159,8 @@ def main():
     p.add_argument('--tier', type=int, choices=(50, 100, 200), default=50)
     p.add_argument('--interval', type=float, default=12)
     args = p.parse_args()
-    if not 4 <= args.interval <= 60:
-        p.error('Use 4–60 seconds between requests; one request per iteration')
+    if not 2.5 <= args.interval <= 60:
+        p.error('Use 2.5–60 seconds between requests; one request per iteration')
     if not (args.home / 'service.lock').is_file() or not (args.home / 'learning.db').is_file():
         p.error('Use an existing NSE-only learning home')
     os.umask(0o077)

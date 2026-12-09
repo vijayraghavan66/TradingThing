@@ -75,8 +75,7 @@ def compare(book, rows, forecasts, now, allow_fills):
                 if min(current, projected) <= 0:
                     continue
                 hold_advantage = (projected - fee(projected, 'SELL')) - (current - fee(current, 'SELL'))
-                incumbent_values.append((hold_advantage, sym))
-            incumbent = min(incumbent_values) if incumbent_values else None
+                incumbent_values.append((hold_advantage, sym, outlook['signal'].horizon_s))
             candidates = []
             for sym, x in forecasts.items():
                 if (sym in held or sym not in rows or not isfinite(x['estimate']) or x['estimate'] <= 0
@@ -115,10 +114,12 @@ def compare(book, rows, forecasts, now, allow_fills):
                     vol = pstdev(b/a - 1 for a,b in zip(closes, closes[1:]))
                     stop = min(STOP_MAX, max(STOP_MIN, 2 * sqrt(30) * vol))
                     if len(held) >= limit:
-                        if not incumbent:
+                        comparable = [(gain, symbol) for gain, symbol, horizon in incumbent_values
+                                      if horizon == sig.horizon_s]
+                        if not comparable:
                             candidate['decision'] = 'no_comparable_incumbent'
                             continue
-                        hold_advantage, incumbent_symbol = incumbent
+                        hold_advantage, incumbent_symbol = min(comparable)
                         out = rows[incumbent_symbol]
                         alternative = candidate['conservative_net'] * candidate['notional']
                         improvement = alternative - float(hold_advantage)

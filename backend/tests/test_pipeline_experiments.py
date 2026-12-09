@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal as D
 from types import SimpleNamespace
 import sqlite3
@@ -64,6 +65,26 @@ def test_rotation_requires_current_quotes_and_reports_unmarked_equity(tmp_path):
     assert r['valuation_stale'] == ['A'] and r['equity'] is None
     assert r['exits'][0]['reason'] == 'no_fresh_sell_depth'
     assert book.open_positions(name).keys() == {'A'}
+
+
+def test_rotation_compares_only_matched_horizons(tmp_path):
+    now = 1800000000
+    book = ShadowBook(str(tmp_path / 'shadow.db'))
+    for limit in LIMITS:
+        book.create(f'marketwide-nse-v2-rotation-{limit}', 'nse', CAPITAL)
+    name = 'marketwide-nse-v2-rotation-5'
+    held = [f'A{i}' for i in range(5)]
+    for s in held:
+        assert book.buy(name, signal(s, now), 100, s, now=now) == 'filled'
+    rows = {s: Observations(now, 100, 2e7, 99.99, 100, 5e4) for s in held + ['B']}
+    outlook = {s: dict(estimate=-.02, signal=replace(signal(s, now), horizon_s=1800)) for s in held}
+    outlook['B'] = dict(estimate=.10, closes=tuple(range(100, 130)), signal=signal('B', now))
+    result = compare(book, rows, outlook, now, False)['5']
+    assert result['rankings'][0]['decision'] == 'no_comparable_incumbent'
+    outlook['A3']['signal'] = replace(outlook['A3']['signal'], horizon_s=outlook['B']['signal'].horizon_s)
+    result = compare(book, rows, outlook, now, False)['5']
+    assert result['rankings'][0]['incumbent'] == 'A3'
+    assert result['rankings'][0]['decision'] == 'rotation_candidate_observe_only'
 
 
 def test_models_match_fresh_quotes_and_do_not_trade_unvalidated(tmp_path):

@@ -41,10 +41,22 @@ def test_nse_delayed_whole_share_fill_and_close(tmp_path, model):
     assert selected['cash'] < NSE.capital
     assert selected['fees'] > 20_000_000
     assert first['money_unit'] == 'INR microrupee'
-    book = ModelPaper(ledger,source,NSE)
     with pytest.raises(ValueError, match='market mismatch'):
         ModelPaper(ledger,source)
     book.step({},NOON+1800)
+    # SQLite backup must preserve an open holding and a queued exit deadline.
+    recovered = tmp_path/'verified-backup.sqlite3'
+    with closing(sqlite3.connect(ledger)) as live, closing(sqlite3.connect(recovered)) as copy:
+        live.backup(copy)
+        assert copy.execute('pragma integrity_check').fetchone() == ('ok',)
+        assert not copy.execute('pragma foreign_key_check').fetchall()
+        for table in ('books', 'positions', 'forecasts', 'events', 'fills'):
+            sql = f'select * from {table} order by rowid'
+            assert live.execute(sql).fetchall() == copy.execute(sql).fetchall()
+    book = ModelPaper(recovered,source,NSE)
+    assert book.held() == {'NIFTYBEES.NS'}
+    book.step(data(NOON+1804),NOON+1804)
+    assert book.held()
     book.step(data(NOON+1806,depth=1),NOON+1806)
     assert book.held()
     book.step(data(NOON+1807),NOON+1807,entries=False)
