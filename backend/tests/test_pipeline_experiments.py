@@ -53,6 +53,19 @@ def test_capacity_lanes_compare_under_same_capital_without_dispatch(tmp_path):
         assert not book.fills(lane['name'])
 
 
+def test_rotation_requires_current_quotes_and_reports_unmarked_equity(tmp_path):
+    now = 1800000000
+    book = ShadowBook(str(tmp_path / 'shadow.db'))
+    for n in LIMITS:
+        book.create(f'marketwide-nse-v2-rotation-{n}', 'nse', CAPITAL)
+    name = 'marketwide-nse-v2-rotation-5'
+    assert book.buy(name, signal('A', now), 100, 'initial', now=now) == 'filled'
+    r = compare(book, {'A': Observations(now-16, 80, 2e7, 79.99, 80, 5e4)}, {}, now, True)['5']
+    assert r['valuation_stale'] == ['A'] and r['equity'] is None
+    assert r['exits'][0]['reason'] == 'no_fresh_sell_depth'
+    assert book.open_positions(name).keys() == {'A'}
+
+
 def test_models_match_fresh_quotes_and_do_not_trade_unvalidated(tmp_path):
     now = 1800000000
     path = tmp_path / 'learning.db'

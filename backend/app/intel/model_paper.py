@@ -34,7 +34,10 @@ def sale(qty, bid, market):
 
 
 class ModelPaper:
-    def __init__(self, path, source, market=KRAKEN):
+    def __init__(self, path, source, market=KRAKEN, *, models=MODELS):
+        self.models = tuple(models)
+        if not self.models or len(set(self.models)) != len(self.models):
+            raise ValueError('Expected a nonempty, unique model roster')
         self.path = Path(path)
         self.source = Path(source)
         self.market = market
@@ -70,7 +73,10 @@ class ModelPaper:
             create index if not exists model_fills on fills(model,side);
             create index if not exists unsettled_forecasts on forecasts(feature_ts) where actual is null;
             ''')
-            db.executemany('insert or ignore into books values(?,?,?)', ((m,market.capital,time.time()) for m in MODELS))
+            existing = {row[0] for row in db.execute('select model from books')}
+            if existing - set(self.models):
+                raise ValueError('Paper ledger model roster mismatch')
+            db.executemany('insert or ignore into books values(?,?,?)', ((m,market.capital,time.time()) for m in self.models))
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=3)
@@ -111,10 +117,10 @@ class ModelPaper:
     def receive(self, db, now):
         cursor = db.execute('select coalesce(max(id),0) from forecasts').fetchone()[0]
         for r in db.execute('''select id,model,version,symbol,feature_ts,published,expires,anchor,expected
-            from learning.paper_publications where id>? order by id limit 128''', (cursor,)).fetchall():
+            from learning.paper_publications where id>? order by id limit 1024''', (cursor,)).fetchall():
             db.execute("insert into forecasts values(?,?,?,?,?,?,?,?,?,'pending',?,null)", (*r,now+DELAY))
             self.event(db,r,now,'FORECAST','published')
-            if (r['model'] not in MODELS or not r['symbol'].endswith(self.market.suffix)
+            if (r['model'] not in self.models or not r['symbol'].endswith(self.market.suffix)
                     or not all(map(math.isfinite,(r['published'],r['expires'],r['anchor'],r['expected'])))
                     or r['anchor'] <= 0 or r['expected'] <= -1):
                 self.reject(db,r,now,'invalid_forecast')

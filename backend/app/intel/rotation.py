@@ -1,6 +1,6 @@
 """Isolated NSE capacity/rotation experiments, using executable top-of-book quotes."""
 from decimal import Decimal as D
-from math import floor, sqrt
+from math import floor, isfinite, sqrt
 from statistics import pstdev
 
 from app.config import settings
@@ -35,6 +35,9 @@ def exits(pos, bid, now):
 def compare(book, rows, forecasts, now, allow_fills):
     """No substitution for stale quotes; compare cash-equivalent alternatives over one horizon."""
     reports = {}
+    rows = {s: r for s, r in rows.items()
+            if all(map(isfinite, (r.epoch, r.bid, r.ask, r.depth)))
+            and 0 <= now - r.epoch <= 15 and 0 < r.bid <= r.ask and r.depth > 0}
     marks = {s: r.bid for s, r in rows.items()}
     for limit in LIMITS:
         name = f'marketwide-nse-v2-rotation-{limit}'
@@ -56,16 +59,28 @@ def compare(book, rows, forecasts, now, allow_fills):
                     result = book.sell(name, sym, bid, f'{name}:{sym}:{pos["opened"]}:exit', reason, now) if allow_fills else 'observation_only'
                     events.append(dict(symbol=sym, action='SELL', reason=reason, result=result))
             held = book.open_positions(name)
-            if not held:
-                incumbent = None
-            else:
-                # Require a fresh forecast on the incumbent, not a default assumption of zero edge.
-                estimates = [(forecasts[s]['estimate'], s) for s in held if s in forecasts and s in rows
-                             and D(str(rows[s].depth)) >= held[s]['qty'] * D(str(rows[s].bid))]
-                incumbent = min(estimates)[1] if estimates else None
+            incumbent_values = []
+            for sym, pos in held.items():
+                r, outlook = rows.get(sym), forecasts.get(sym)
+                if (not r or not outlook or outlook['signal'].expired(now)
+                        or not isfinite(outlook['estimate']) or outlook['estimate'] <= -1
+                        or D(str(r.depth)) < pos['qty'] * D(str(r.bid))):
+                    continue
+                bid = D(str(r.bid))
+                # Compare total projected cash on the same horizon. Both paths owe
+                # an incumbent sell fee, at different prices and times.
+                current = pos['qty'] * book._fill_price('nse', 'SELL', bid, full_nse_cost=True)
+                projected = pos['qty'] * book._fill_price('nse', 'SELL', bid * D(str(1 + outlook['estimate'] * .5)),
+                                                          full_nse_cost=True)
+                if min(current, projected) <= 0:
+                    continue
+                hold_advantage = (projected - fee(projected, 'SELL')) - (current - fee(current, 'SELL'))
+                incumbent_values.append((hold_advantage, sym))
+            incumbent = min(incumbent_values) if incumbent_values else None
             candidates = []
             for sym, x in forecasts.items():
-                if sym in held or x['estimate'] <= 0 or sym not in rows:
+                if (sym in held or sym not in rows or not isfinite(x['estimate']) or x['estimate'] <= 0
+                        or x['signal'].expired(now)):
                     continue
                 r = rows[sym]
                 slip = D(str(settings.NSE_SLIPPAGE_PERCENT)) / 100
@@ -103,22 +118,18 @@ def compare(book, rows, forecasts, now, allow_fills):
                         if not incumbent:
                             candidate['decision'] = 'no_comparable_incumbent'
                             continue
-                        out = rows[incumbent]
-                        # Compare absolute expected benefit: different positions can have
-                        # different notionals. Unallocated cash has zero expected return.
-                        value = held[incumbent]['qty'] * D(str(out.bid))
-                        slipped = held[incumbent]['qty'] * book._fill_price('nse', 'SELL', D(str(out.bid)), full_nse_cost=True)
-                        rotation_cost = value - slipped + fee(slipped, 'SELL')
+                        hold_advantage, incumbent_symbol = incumbent
+                        out = rows[incumbent_symbol]
                         alternative = candidate['conservative_net'] * candidate['notional']
-                        improvement = alternative - max(0, forecasts[incumbent]['estimate']) * float(value) - float(rotation_cost)
-                        candidate.update(incumbent=incumbent, rotation_gain_inr=improvement)
+                        improvement = alternative - float(hold_advantage)
+                        candidate.update(incumbent=incumbent_symbol, rotation_gain_inr=improvement)
                         if improvement <= BUFFER * candidate['notional']:
                             candidate['decision'] = 'keep_incumbent'
                             continue
                         candidate['decision'] = 'rotation_candidate_observe_only'
                         if allow_fills:
-                            candidate['decision'] = book.rotate_nse(name, incumbent, out.bid, sig, rows[sym].ask,
-                                f'{name}:{incumbent}:{sym}:{int(now//60)}', now=now, max_pos=limit,
+                            candidate['decision'] = book.rotate_nse(name, incumbent_symbol, out.bid, sig, rows[sym].ask,
+                                f'{name}:{incumbent_symbol}:{sym}:{int(now//60)}', now=now, max_pos=limit,
                                 alloc=D(1)/limit, max_qty=candidate['quantity'], stop_pct=stop)
                             if candidate['decision'] == 'rotated':
                                 break  # at most one replacement per book and screening cycle
@@ -130,6 +141,14 @@ def compare(book, rows, forecasts, now, allow_fills):
                     candidate.update(decision=result, stop_pct=stop)
                     if result == 'filled':
                         held = book.open_positions(name)
-            reports[str(limit)] = dict(positions=len(held), valuation_stale=sorted(set(held)-set(marks)),
-                                       rankings=candidates, exits=events, **book.summary(name, marks))
+            held = book.open_positions(name)
+            executable_marks = {s: marks[s] for s, p in held.items() if s in marks
+                                and D(str(rows[s].depth)) >= p['qty'] * D(str(marks[s]))}
+            missing = sorted(set(held) - set(executable_marks))
+            summary = book.summary(name, executable_marks)
+            # Cost basis is not a current price; do not expose fallback as NAV.
+            if missing:
+                summary.update(market_value=None, equity=None, unrealized=None, net_pnl=None)
+            reports[str(limit)] = dict(positions=len(held), valuation_stale=missing,
+                                       rankings=candidates, exits=events, **summary)
     return reports

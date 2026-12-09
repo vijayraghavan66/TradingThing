@@ -22,8 +22,11 @@ MIN_ROWS = 2000
 FEATURES = ['ret1', 'ret3', 'ret6', 'ret12', 'vol12', 'vol24', 'ema12', 'ema24', 'range', 'volume']
 
 
-def panel(db, market):
-    cutoff = int(time.time()) - 60 * 86400
+def panel(db, market, *, inference=False):
+    now = int(time.time())
+    # The longest live rolling feature needs 24 bars plus the freshness window.
+    # Keep inference independent of the growing historical fit dataset.
+    cutoff = now - (4 * 3600 if inference else 60 * 86400)
     # Bound the NSE fit/inference working set without pruning any stored history.
     if market == 'nse':
         raw = pd.read_sql_query('''select * from (select symbol,ts,o,h,l,c,v from bars
@@ -304,7 +307,7 @@ if __name__ == '__main__':
     with sqlite3.connect(home/'learning.db', timeout=15) as db:
         init_publications(db)
         if kind in ('nse-train', 'nse-evaluate'):
-            data = panel(db, 'nse')
+            data = panel(db, 'nse', inference=kind == 'nse-evaluate')
             if kind == 'nse-train':
                 settle(db)
                 if not train(db, home, 'nse', data):

@@ -21,6 +21,7 @@ from app.engine.quote_safety import exchange_epoch
 from app.intel.learning import connect
 from app.intel.model_paper import ModelPaper
 from app.intel.paper_market import NSE, UNIT
+from app.intel.quote_schedule import QuoteSchedule
 
 ROOT = Path(__file__).resolve().parents[3]
 BASE = 'https://api.upstox.com'
@@ -64,7 +65,7 @@ def quotes(payload, keys, now):
             bid, ask = float(b['price']), float(a['price'])
             depth = min(bid*float(b['quantity']), ask*float(a['quantity']))
             turnover = float(q['last_price'])*float(q['volume'])
-            if 0 < bid <= ask and min(depth, turnover) > 0 and all(map(math.isfinite,(bid,ask,depth,turnover))):
+            if 0 < bid <= ask and min(float(b['quantity']), float(a['quantity']), depth, turnover) > 0 and all(map(math.isfinite,(bid,ask,depth,turnover))):
                 result[symbol] = Quote(stamp,bid,ask,depth,turnover)
         except (TypeError, ValueError, KeyError, IndexError, OverflowError):
             continue
@@ -118,6 +119,7 @@ class Worker:
         self.metrics = dict(bulk_calls=0, candle_calls=0, failures=0, fresh_quotes=0)
         self.cycle_seen = set()
         self.previous_scan_quotes = 0
+        self.execution_schedule = QuoteSchedule()
 
     def request(self, path, token, params=None):
         response = self.client.get(BASE+path, params=params, headers={'Authorization': f'Bearer {token}'})
@@ -154,9 +156,18 @@ class Worker:
                                            (now-120,))} if db.execute("select 1 from sqlite_master where name='paper_publications'").fetchone() else set()
             latest = dict(db.execute("select symbol,max(ts) from bars where market='nse' group by symbol"))
         held = self.book.held()
-        live = self.quote_batch((sorted(held) + sorted(recent-held))[:64], token)
-        self.metrics['fresh_quotes'] = len(live)
-        self.book.step(live,time.time(),entries=self.entries)
+        live = {}
+        served = 0
+        try:
+            for batch in self.execution_schedule.plan(held, recent):
+                live.update(self.quote_batch(batch, token))
+                served += len(batch)
+        finally:
+            # A failed candidate request must not discard valid held-position quotes.
+            self.metrics.update(fresh_quotes=len(live), execution_requested=served,
+                                execution_backlog=max(0, len(held | recent) - served),
+                                held_without_quote=len(held - live.keys()))
+            self.book.step(live,time.time(),entries=self.entries)
         if now >= self.next_screen:
             self.next_screen = now+20
             symbols = list(self.master)
