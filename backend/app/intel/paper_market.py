@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D, ROUND_DOWN, ROUND_UP
 from typing import Callable
 
-from app.intel.nse_equity_costs import delivery_order
+from app.intel.nse_equity_costs import delivery_order, intraday_order
 
 UNIT = 1_000_000
 
@@ -32,6 +32,12 @@ class PaperMarket:
     max_spread: float
     min_turnover: float = 0
     session_open: Callable[[float], bool] = always_open
+
+    def square_off_at(self, epoch):
+        return None
+
+    def sell_fee(self, gross, *, buy_gross=None, opened=None, now=None):
+        return self.fee(gross, 'SELL')
 
     def entry_session(self, now, expires):
         if self.name == 'crypto':
@@ -68,3 +74,34 @@ KRAKEN = PaperMarket('crypto', 'USD microdollar', '/USD', 1000 * UNIT, 50 * UNIT
                      D('.0005'), D('.00000001'), .002)
 NSE = PaperMarket('nse', 'INR microrupee', '.NS', 100_000 * UNIT, 10_000 * UNIT, 3_000 * UNIT, 5,
                   D('.0005'), D(1), .002, 5_000_000, nse_open)
+
+
+class IntradayMarket(PaperMarket):
+    def square_off_at(self, epoch):
+        from app.core.market_calendar import active_session_end
+        end = active_session_end(datetime.fromtimestamp(epoch, timezone.utc))
+        return end.timestamp() - 900 if end else None
+
+    def entry_session(self, now, expires):
+        cutoff = self.square_off_at(now)
+        return cutoff is not None and expires + 60 <= cutoff and super().entry_session(now, expires)
+
+    def fee(self, gross, side):
+        return intraday_order(D(gross) / UNIT, side) * UNIT
+
+    def sell_fee(self, gross, *, buy_gross=None, opened=None, now=None):
+        buy = D(buy_gross) / UNIT
+        sell = D(gross) / UNIT
+        # A failed same-session exit is not a matched intraday transaction.
+        # Reserve conservative delivery costs (including the buy fee difference)
+        # and a modeled failed-square-off charge on the eventual real quote.
+        if self.square_off_at(opened) != self.square_off_at(now):
+            return UNIT * (delivery_order(sell, 'SELL') + delivery_order(buy, 'BUY')
+                           - intraday_order(buy, 'BUY') + D(59))
+        return UNIT * (intraday_order(sell, 'SELL', matched_buy=buy)
+                       + (D(59) if now >= self.square_off_at(opened) + 300 else D(0)))
+
+
+NSE_INTRADAY = IntradayMarket('nse-intraday', NSE.money_unit, NSE.suffix, NSE.capital, NSE.lot,
+                              NSE.loss_limit, NSE.max_pos, NSE.slip, NSE.quantity_step,
+                              NSE.max_spread, NSE.min_turnover, nse_open)

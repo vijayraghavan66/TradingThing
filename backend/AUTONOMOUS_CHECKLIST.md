@@ -51,6 +51,13 @@ Record actual eligible paper entries and exits, forecasts settled, and realized 
 - At 12:12 IST the NSE paper journal showed 113 distinct symbols per tree cumulatively and 102 in the preceding 15 minutes; Kronos had 11 cumulative and 3 recent. The faster collector showed 78 fresh names of 200. Both Kraken trees recorded 35 distinct symbols (up from 9), while Kronos remained on one. The Kraken books recorded no fills, and the only observed NSE round trip remained the ZENTEC loss above. No forecast count is evidence of profitability.
 - Rotation now compares incumbent and challenger estimates only at matched horizons. Atomic replacement is regression-tested, not verified live. BSE fills are still disabled pending authoritative per-scrip charges plus native execution checks. Automatic experimental promotion still needs independent equal-capital forward books with matched complete sessions and eligible closed trades; no operational promotion. The account-level sustainable ₹2,000/day objective remains unproven.
 
+## December 9, 2026 — intraday and rotation forward books
+
+- Deployed four independent, cash-funded NSE intraday model books and four isolated delivery rotation capacity books. Original NSE, Kraken and ensemble services were not restarted. See [policy, operation and live evidence](NSE_INTRADAY_FORWARD.md).
+- The first 312 eligible-scope intraday publications produced 312 HOLDs and no fills. Live rotation rankings were recorded but no book accepted an entry or a replacement. Neither a live square-off nor a paired rotation is verified.
+- A calendar-aligned audit measured 206 and 201 distinct symbols per tree in consecutive completed 15-minute blocks; only 2 of 15 completed blocks cleared 200 at the 13:00 IST probe. Full-session acceptance remains open.
+- VWAP pullback and volume-confirmed range expansion replayed at 30, 60 and 180 minutes. All training comparisons favored cash; no challenger promoted. BSE still lacks a verified actionable tariff mapping; model promotion still lacks eligible matched independent version runs with enough complete sessions and closes. No automatic promotion has been enabled.
+
 ## December 9, 2026 — product-cost audit and inference recovery
 
 - [ZENTEC fee reconciliation and product replay](NSE_PRODUCT_RESEARCH.md): the historical ₹89.21 delivery-schedule charge and ₹113.13 loss are unchanged. Under separate intraday rules the same notional would incur approximately ₹22.38, not a retroactive adjustment or an executable strategy. Cost-aware 120-minute challengers did not beat cash on the held-out sessions; no new lane was enabled based on these results.

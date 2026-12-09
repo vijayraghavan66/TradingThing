@@ -98,6 +98,16 @@ def is_weekday(dt=None):
     return _local(dt).weekday() < 5
 
 
+def active_session_end(dt):
+    """Return the exact end of the current verified session, or None."""
+    local = _local(dt)
+    bounds, _ = _calendar(local.date())
+    for start, end in bounds or ():
+        if start <= local.time() < end:
+            return IST.localize(datetime.combine(local.date(), end))
+    return None
+
+
 def is_market_open(dt=None):
     return market_status(dt)['is_open']
 

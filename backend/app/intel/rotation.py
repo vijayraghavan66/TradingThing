@@ -4,8 +4,7 @@ from math import floor, isfinite, sqrt
 from statistics import pstdev
 
 from app.config import settings
-from app.engine.execution import OrderExecutor
-from app.models.order import OrderSide
+from app.intel.nse_equity_costs import delivery_order
 
 LIMITS = (5, 10, 15, 20)
 CAPITAL = D('100000')
@@ -16,7 +15,7 @@ MAX_HOLD = 6 * 3600
 
 
 def fee(notional, side):
-    return D(str(OrderExecutor().calculate_transaction_costs(float(notional), OrderSide[side])))
+    return delivery_order(notional, side)
 
 
 def exits(pos, bid, now):
@@ -32,7 +31,7 @@ def exits(pos, bid, now):
     return None
 
 
-def compare(book, rows, forecasts, now, allow_fills):
+def compare(book, rows, forecasts, now, allow_fills, *, allow_entries=True, max_entry=None):
     """No substitution for stale quotes; compare cash-equivalent alternatives over one horizon."""
     reports = {}
     rows = {s: r for s, r in rows.items()
@@ -70,8 +69,9 @@ def compare(book, rows, forecasts, now, allow_fills):
                 # Compare total projected cash on the same horizon. Both paths owe
                 # an incumbent sell fee, at different prices and times.
                 current = pos['qty'] * book._fill_price('nse', 'SELL', bid, full_nse_cost=True)
-                projected = pos['qty'] * book._fill_price('nse', 'SELL', bid * D(str(1 + outlook['estimate'] * .5)),
-                                                          full_nse_cost=True)
+                anchor = D(str(outlook.get('anchor', r.ask)))
+                target_bid = anchor * bid / D(str(r.ask)) * D(str(1 + outlook['estimate'] * .5))
+                projected = pos['qty'] * book._fill_price('nse', 'SELL', target_bid, full_nse_cost=True)
                 if min(current, projected) <= 0:
                     continue
                 hold_advantage = (projected - fee(projected, 'SELL')) - (current - fee(current, 'SELL'))
@@ -88,15 +88,19 @@ def compare(book, rows, forecasts, now, allow_fills):
                 sell = (bid * (1 - slip)).quantize(D('.01'), rounding='ROUND_DOWN')
                 if sell <= 0:
                     continue
-                qty = floor(min(cap, D(str(r.depth))) / buy)
+                budget = min(cap, D(str(max_entry))) if max_entry is not None else cap
+                qty = floor(min(budget, D(str(r.depth))) / buy)
                 if qty < 1:
                     continue
-                while qty and qty * buy + fee(qty * buy, 'BUY') > cap:
+                while qty and qty * buy + fee(qty * buy, 'BUY') > budget:
                     qty -= 1
                 if not qty:
                     continue
                 cost = qty * buy + fee(qty * buy, 'BUY')
-                forecast = qty * sell * D(str(1 + x['estimate'] * .5))
+                forecast = qty * book._fill_price('nse', 'SELL', D(str(x.get('anchor', r.ask))) * bid / ask
+                                                  * D(str(1 + x['estimate'] * .5)), full_nse_cost=True)
+                if forecast <= 0:
+                    continue
                 net = (forecast - fee(forecast, 'SELL')) / cost - 1
                 candidates.append(dict(symbol=sym, conservative_net=float(net), quantity=qty, notional=float(cost)))
             candidates.sort(key=lambda x: (-x['conservative_net'], x['symbol']))
@@ -104,6 +108,9 @@ def compare(book, rows, forecasts, now, allow_fills):
                 for candidate in candidates:
                     if candidate['conservative_net'] <= BUFFER:
                         candidate['decision'] = 'below_complete_cost_with_buffer'
+                        continue
+                    if not allow_entries or (max_entry is not None and book._p(name)[4] <= -D(3000)):
+                        candidate['decision'] = 'loss_or_entries_disabled'
                         continue
                     sym = candidate['symbol']
                     sig = forecasts[sym]['signal']

@@ -26,10 +26,10 @@ def quote_at(q, now):
             and 0 <= now-q.epoch <= MAX_QUOTE_AGE and 0 < q.bid <= q.ask and q.depth > 0)
 
 
-def sale(qty, bid, market):
+def sale(qty, bid, market, *, buy_gross=None, opened=None, now=None):
     price = market.price(D(str(bid)), 'SELL')
     gross = int(qty * price * UNIT)
-    fee = int(market.fee(gross, 'SELL'))
+    fee = int(market.sell_fee(gross, buy_gross=buy_gross, opened=opened, now=now))
     return gross-fee, price, fee
 
 
@@ -172,7 +172,7 @@ class ModelPaper:
         fee = int(self.market.fee(gross, 'BUY'))
         cost = gross+fee
         target_bid = D(str(f['anchor']))*(1+D(str(f['expected'])))*D(str(q.bid))/D(str(q.ask))
-        projected = sale(qty, target_bid, self.market)[0] if qty else 0
+        projected = sale(qty, target_bid, self.market, buy_gross=gross, opened=now, now=f['expires'])[0] if qty else 0
         net = D(projected)/cost-1 if cost else D(-1)
         detail = dict(net=float(net),bid=q.bid,ask=q.ask,depth=q.depth,quote_at=q.epoch)
         if (q.ask > q.bid*(1+self.market.max_spread) or q.depth < self.market.lot/UNIT
@@ -182,7 +182,11 @@ class ModelPaper:
         if f['expected'] <= 0 or net <= BUFFER:
             self.reject(db,f,now,'edge_below_cost_and_buffer',**detail)
             return
-        positions = db.execute('select symbol from positions where model=?',(f['model'],)).fetchall()
+        positions = db.execute('select symbol,expires from positions where model=?',(f['model'],)).fetchall()
+        if self.market.square_off_at(now) is not None and any(
+                self.market.square_off_at(p['expires']) != self.market.square_off_at(now) for p in positions):
+            self.reject(db,f,now,'unresolved_prior_session_exit',**detail)
+            return
         if len(positions) >= self.market.max_pos or any(p[0] == f['symbol'] for p in positions):
             self.reject(db,f,now,'position_limit_or_duplicate',**detail)
             return
@@ -210,16 +214,27 @@ class ModelPaper:
         return (quote_at(quote, now) and self.market.session_open(now)
                 and self.market.session_open(quote.epoch) and self.market.price(D(str(quote.bid)), 'SELL') > 0)
 
+    @staticmethod
+    def position_query():
+        return ("select p.*, b.at as opened, b.fee as entry_fee from positions p "
+                "join fills b on b.forecast=p.forecast and b.side='BUY'")
+
+    def liquidation(self, position, quote, now):
+        return sale(D(position['quantity']), quote.bid, self.market,
+                    buy_gross=position['cost']-position['entry_fee'], opened=position['opened'], now=now)
+
     def exit_positions(self, db, quotes, now):
-        for p in db.execute('select * from positions').fetchall():
+        for p in db.execute(self.position_query()).fetchall():
             q = quotes.get(p['symbol'])
             valid = self.executable(q,now)
             qty = D(p['quantity'])
             f = dict(model=p['model'],id=p['forecast'])
             if valid:
-                proceeds,price,fee = sale(qty,q.bid,self.market)
+                proceeds,price,fee = self.liquidation(p,q,now)
             if p['exit_due'] is None:
-                reason = ('horizon' if now >= p['expires'] else
+                cutoff = self.market.square_off_at(p['opened'])
+                reason = ('session_square_off' if cutoff is not None and now >= cutoff else
+                          'horizon' if now >= p['expires'] else
                           'net_stop' if valid and D(proceeds) <= p['cost']*(1-STOP) else None)
                 if reason:
                     self.queue_exit(db,p['model'],p['symbol'],now,reason)
@@ -251,11 +266,12 @@ class ModelPaper:
             result = []
             for b in db.execute('select * from books order by model'):
                 positions = []
-                for p in db.execute('select * from positions where model=?',(b['model'],)):
+                for p in db.execute(self.position_query()+' where p.model=?',(b['model'],)):
                     q = quotes.get(p['symbol'])
                     qty = D(p['quantity'])
-                    mark = (sale(qty,q.bid,self.market)[0] if self.executable(q,now) and D(str(q.depth)) >= qty*D(str(q.bid)) else None)
-                    positions.append(dict(p,net_liquidation_value=mark))
+                    mark = (self.liquidation(p,q,now)[0] if self.executable(q,now) and D(str(q.depth)) >= qty*D(str(q.bid)) else None)
+                    positions.append({**{k: p[k] for k in p.keys() if k not in ('entry_fee', 'opened')},
+                                      'net_liquidation_value': mark})
                 equity = None if any(p['net_liquidation_value'] is None for p in positions) else b['cash']+sum(p['net_liquidation_value'] for p in positions)
                 result.append(dict(b,initial_capital=self.market.capital,equity=equity,positions=positions,
                     realized=db.execute('select coalesce(sum(pnl),0) from fills where model=?',(b['model'],)).fetchone()[0],

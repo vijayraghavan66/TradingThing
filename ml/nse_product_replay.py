@@ -50,7 +50,7 @@ def prepare(bars, sessions, as_of, hold):
     b['day'] = local.dt.strftime('%Y-%m-%d')
     minute = local.dt.hour * 60 + local.dt.minute
     b = b[(minute >= 555) & (minute < 930) & b.day.isin(sessions)].copy()
-    if hold in (6, 24, 36):
+    if hold in (6, 12, 24, 36):
         g = b.groupby(['symbol','day'], sort=False)
         b['momentum'] = b.c / g.c.shift(6) - 1
         # The signal candle has only just closed at ts + STEP. Allow one
