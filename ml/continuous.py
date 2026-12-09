@@ -179,18 +179,33 @@ def predict(db, home, market, data):
                 save_prediction(db,version,market,r.symbol,int(r.ts),int(r.target),value,meta['assumed_round_trip_cost'])
 
 
-def kronos(db):
-    """Fixed Mini challenger; only genuine completed Kraken hourly context, no fine-tune."""
-    raw = pd.read_sql_query("select ts,o,h,l,c,v from bars where market='crypto' and symbol='BTC/USD' order by ts desc limit 864", db)
+KRONOS_VERSION = 'kronos-mini-rolling-1'
+
+
+def kronos_context(raw, now):
+    """48 complete hourly bars ending at a recent 15-minute boundary."""
     if raw.empty:
+        return None
+    end = min(int(now), int(raw.ts.max())+STEP) // 900 * 900
+    start = end-48*3600
+    if not 0 <= now-end <= 900:
+        return None
+    raw = raw[(raw.ts >= start) & (raw.ts < end)].sort_values('ts')
+    if not np.array_equal(raw.ts.to_numpy(), np.arange(start,end,STEP)):
+        return None
+    raw = raw.set_index(pd.to_datetime(raw.ts, unit='s', utc=True))
+    groups = raw.resample('1h', origin=pd.Timestamp(start, unit='s', tz='UTC'))
+    return end-STEP, groups.agg(dict(o='first',h='max',l='min',c='last',v='sum'))
+
+
+def kronos(db):
+    """Fixed Mini challenger; genuine Kraken OHLC only, no fine-tune."""
+    raw = pd.read_sql_query("select ts,o,h,l,c,v from bars where market='crypto' and symbol='BTC/USD' order by ts desc limit 864", db)
+    context = kronos_context(raw,time.time())
+    if context is None:
         return
-    raw = raw.sort_values('ts').set_index(pd.to_datetime(raw.sort_values('ts').ts, unit='s', utc=True))
-    groups = raw.resample('1h')
-    hourly = groups.agg(dict(o='first',h='max',l='min',c='last',v='sum'))[groups.size() == 12].tail(48)
-    if len(hourly) < 48 or (hourly.index[-1]-hourly.index[0]).total_seconds() != 47*3600:
-        return
-    t = int(hourly.index[-1].timestamp()) + 3600 - STEP
-    if not 0 <= time.time() - (t + STEP) <= 900 or db.execute("select 1 from predictions where version='kronos-mini-fixed-1' and ts=?",(t,)).fetchone():
+    t,hourly = context
+    if db.execute('select 1 from predictions where version=? and ts=?',(KRONOS_VERSION,t)).fetchone():
         return
     from kronos_mlx import Kronos, KronosPredictor, KronosTokenizer
     m = KronosPredictor(Kronos.from_pretrained('NeoQuasar/Kronos-mini'),
@@ -201,8 +216,8 @@ def kronos(db):
     out = m.predict(hourly.rename(columns=dict(o='open',h='high',l='low',c='close',v='volume')).reset_index(drop=True),
                     x,y,pred_len=1,sample_count=1,verbose=False)
     with db:
-        db.execute('insert or ignore into versions values(?,?,?,?,?)', ('kronos-mini-fixed-1','kronos-mlx','crypto',int(time.time()),json.dumps(dict(status='fixed challenger',source='Kraken spot OHLC',infer_ms_first=(time.perf_counter()-start)*1000))))
-        save_prediction(db,'kronos-mini-fixed-1','crypto','BTC/USD',t,t+3600,out.close.iloc[-1]/hourly.c.iloc[-1]-1,.009)
+        db.execute('insert or ignore into versions values(?,?,?,?,?)', (KRONOS_VERSION,'kronos-mlx','crypto',int(time.time()),json.dumps(dict(status='fixed challenger',source='Kraken spot OHLC',origin_stride_seconds=900,infer_ms_first=(time.perf_counter()-start)*1000))))
+        save_prediction(db,KRONOS_VERSION,'crypto','BTC/USD',t,t+3600,out.close.iloc[-1]/hourly.c.iloc[-1]-1,.009)
 
 
 def settle(db):

@@ -4,7 +4,7 @@ import time
 import numpy as np
 import pandas as pd
 
-from continuous import FEATURES, init_publications, panel, save_prediction, settle, split
+from continuous import FEATURES, init_publications, kronos_context, panel, save_prediction, settle, split
 
 
 def test_purge_and_next_holdout_do_not_reuse_old_test_origins():
@@ -51,3 +51,15 @@ def test_publication_is_forward_only_and_immutable():
             from paper_publications''').fetchone()
         assert (model,feature,target,anchor,edge)==('lightgbm',300,2400,100,.02)
         assert start <= published <= time.time()
+
+
+def test_rolling_kronos_context_is_recent_and_has_no_missing_bars():
+    end = 900 * 401
+    stamps = np.arange(end-48*3600,end,300)
+    raw = pd.DataFrame(dict(ts=stamps,o=100,h=102,l=99,c=101,v=2))
+    t,bars = kronos_context(raw,end+30)
+    assert t==end-300 and len(bars)==48
+    assert bars.index[-1].timestamp()==end-3600
+    assert (bars.v==24).all()
+    assert kronos_context(raw.drop(index=5),end+30) is None
+    assert kronos_context(raw,end+901) is None
