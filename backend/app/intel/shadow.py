@@ -56,10 +56,23 @@ class ShadowBook:
         return r[0], D(r[1]), D(r[2]), D(r[3]), D(r[4])
     def open_positions(self, name):
         return {r[0]: dict(qty=D(r[1]), entry=D(r[2]), fee=D(r[3]), opened=r[4], stop=D(r[5]) if r[5] else None, take=D(r[6]) if r[6] else None, peak=D(r[7])) for r in self.db.execute("select symbol,qty,entry,entry_fee,opened,stop,take,peak from positions where name=?", (name,))}
-    def _fill_price(self, market, side, px):
+    def _fill_price(self, market, side, px, *, full_nse_cost=False):
+        if full_nse_cost:
+            from app.config import settings
+            s = D(str(settings.NSE_SLIPPAGE_PERCENT)) / 100
+            rounding = 'ROUND_UP' if side == 'BUY' else 'ROUND_DOWN'
+            return (px * (1 + s if side == 'BUY' else 1 - s)).quantize(D('.01'), rounding=rounding)
         s = D(str(COSTS[market]["slip_side"]))
         return px * (1 + s) if side == "BUY" else px * (1 - s)
-    def buy(self, name, sig: StandardSignal, price, key, max_pos=5, alloc=D("0.2"), profile="intraday", now=None):
+
+    def _fee(self, market, side, notional, full_nse_cost):
+        if full_nse_cost:
+            from app.intel.rotation import fee
+            return fee(notional, side)
+        return q(notional * D(str(COSTS[market]['fee_side'])))
+
+    def buy(self, name, sig: StandardSignal, price, key, max_pos=5, alloc=D("0.2"), profile="intraday", now=None,
+            *, max_qty=None, stop_pct=None):
         """Idempotent via key. Fills at sig-time price + slippage; fee on notional."""
         now = now or time.time()
         with self.lock:
@@ -68,26 +81,47 @@ class ShadowBook:
             market, cap, cash, fees, real = self._p(name); pos = self.open_positions(name)
             if sig.symbol in pos: return "rejected:already_held"
             if len(pos) >= max_pos: return "rejected:max_positions"
-            fp = q(self._fill_price(market, "BUY", D(str(price)))); fr = D(str(COSTS[market]["fee_side"]))
+            full_cost = name.startswith('marketwide-nse-v2-rotation-')
+            fp = q(self._fill_price(market, "BUY", D(str(price)), full_nse_cost=full_cost)); fr = D(str(COSTS[market]["fee_side"]))
+            if fp <= 0: return 'rejected:invalid_price'
             budget = min(cash, cap * alloc); qty = q(budget / (fp * (1 + fr)))
             if market == "nse": qty = qty.to_integral_value(rounding="ROUND_DOWN")
-            if qty <= 0: return "rejected:insufficient_cash"
-            fee = q(qty * fp * fr); cost = qty * fp + fee
-            if cost > cash: return "rejected:insufficient_cash"
+            if max_qty is not None:
+                # NSE v2 ranked the exact whole-share size: fixed fees mean a
+                # smaller fill can invalidate its edge. Reject rather than resize.
+                qty = D(max_qty) if full_cost else min(qty, D(max_qty))
+            fee = self._fee(market, 'BUY', qty * fp, full_cost)
+            if qty <= 0 or qty * fp + fee > (budget if full_cost else cash): return "rejected:insufficient_cash"
+            cost = qty * fp + fee
             pr = PROFILES[profile]
+            stop = pr['stop_pct'] if stop_pct is None else stop_pct
             take = D(str(1 + pr['take_pct']))
-            if name.startswith('marketwide-'):
+            if full_cost:
+                bid = (fp * take).quantize(D('.01'), rounding='ROUND_UP')
+                for _ in range(32):
+                    net_fill = self._fill_price(market, 'SELL', bid, full_nse_cost=True) * qty
+                    deficiency = cost * take - net_fill + self._fee(market, 'SELL', net_fill, True)
+                    if deficiency <= 0:
+                        break
+                    bid += max(D('.01'), (deficiency/qty).quantize(D('.01'), rounding='ROUND_UP'))
+                else:
+                    return 'rejected:unpriceable_target'
+                take = bid / fp
+            elif name.startswith('marketwide-'):
                 # The trigger is a bid; entry is already a slipped ask. Include both fees
                 # and sell slippage, then set the profile target on NET capital return.
                 slip = D(str(COSTS[market]['slip_side']))
                 take *= (1 + fr) / ((1 - fr) * (1 - slip))
-            self.db.execute("begin immediate")
+            self.db.execute('savepoint shadow_fill')
             try:
                 self.db.execute("update portfolios set cash=?,fees=? where name=?", (str(q(cash - cost)), str(fees + fee), name))
-                self.db.execute("insert into positions values(?,?,?,?,?,?,?,?,?)", (name, sig.symbol, str(qty), str(fp), str(fee), now, str(q(fp * D(str(1 - pr['stop_pct'])))), str((fp * take).quantize(Q, rounding='ROUND_UP')), str(fp)))
+                self.db.execute("insert into positions values(?,?,?,?,?,?,?,?,?)", (name, sig.symbol, str(qty), str(fp), str(fee), now, str(q(fp * D(str(1 - stop)))), str((fp * take).quantize(Q, rounding='ROUND_UP')), str(fp)))
                 self.db.execute("insert into fills(name,symbol,side,qty,price,fee,pnl,reason,ts,key) values(?,?,?,?,?,?,?,?,?,?)", (name, sig.symbol, "BUY", str(qty), str(fp), str(fee), None, sig.strategy, now, key))
-                self.db.execute("commit")
-            except Exception: self.db.execute("rollback"); raise
+                self.db.execute('release shadow_fill')
+            except Exception:
+                self.db.execute('rollback to shadow_fill')
+                self.db.execute('release shadow_fill')
+                raise
             return "filled"
     def sell(self, name, symbol, price, key, reason, now=None):
         now = now or time.time()
@@ -95,16 +129,42 @@ class ShadowBook:
             if self.db.execute("select 1 from fills where key=?", (key,)).fetchone(): return "duplicate"
             market, cap, cash, fees, real = self._p(name); pos = self.open_positions(name).get(symbol)
             if not pos: return "rejected:no_position"
-            fp = q(self._fill_price(market, "SELL", D(str(price)))); fee = q(pos["qty"] * fp * D(str(COSTS[market]["fee_side"])))
+            full_cost = name.startswith('marketwide-nse-v2-rotation-')
+            fp = q(self._fill_price(market, "SELL", D(str(price)), full_nse_cost=full_cost))
+            if fp <= 0: return 'rejected:invalid_price'
+            fee = self._fee(market, 'SELL', pos['qty'] * fp, full_cost)
             proceeds = pos["qty"] * fp - fee; pnl = q(proceeds - (pos["qty"] * pos["entry"] + pos["fee"]))
-            self.db.execute("begin immediate")
+            self.db.execute('savepoint shadow_fill')
             try:
                 self.db.execute("update portfolios set cash=?,fees=?,realized=? where name=?", (str(q(cash + proceeds)), str(fees + fee), str(real + pnl), name))
                 self.db.execute("delete from positions where name=? and symbol=?", (name, symbol))
                 self.db.execute("insert into fills(name,symbol,side,qty,price,fee,pnl,reason,ts,key) values(?,?,?,?,?,?,?,?,?,?)", (name, symbol, "SELL", str(pos["qty"]), str(fp), str(fee), str(pnl), reason, now, key))
-                self.db.execute("commit")
-            except Exception: self.db.execute("rollback"); raise
+                self.db.execute('release shadow_fill')
+            except Exception:
+                self.db.execute('rollback to shadow_fill')
+                self.db.execute('release shadow_fill')
+                raise
             return "filled"
+    def rotate_nse(self, name, incumbent, bid, sig, ask, key, *, now, max_pos, alloc, max_qty, stop_pct):
+        """Both legs in a single transaction; a rejected buy preserves the incumbent."""
+        if not name.startswith('marketwide-nse-v2-rotation-'):
+            return 'rejected:not_rotation_book'
+        with self.lock:
+            self.db.execute('savepoint shadow_rotation')
+            committed = False
+            try:
+                result = self.sell(name, incumbent, bid, key + ':sell', 'capital_rotation', now)
+                if result != 'filled':
+                    return result
+                result = self.buy(name, sig, ask, key + ':buy', max_pos=max_pos, alloc=alloc,
+                                  now=now, max_qty=max_qty, stop_pct=stop_pct)
+                committed = result == 'filled'
+                return 'rotated' if committed else result
+            finally:
+                if not committed:
+                    self.db.execute('rollback to shadow_rotation')
+                self.db.execute('release shadow_rotation')
+
     def check_exits(self, name, prices: dict, profile="intraday", now=None, max_age_s=120, price_ts: dict | None = None):
         """Continuous risk evaluation: stop, take, trailing, max hold. Rejects stale prices."""
         now = now or time.time(); out = []

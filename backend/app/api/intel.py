@@ -87,6 +87,11 @@ async def start_shadow():
     _tasks.extend(scanner.start(book()))
 
 
+@router.get('/marketwide/decisions/{market}')
+async def marketwide_decisions(market: Literal['nse', 'crypto']):
+    return await asyncio.to_thread(book().decisions, f'marketwide-scan-{market}-v2')
+
+
 @router.get('/marketwide')
 async def marketwide_status():
     from app.intel.marketwide import scanner
