@@ -25,6 +25,7 @@ dependencies = [
     "python-jose[cryptography]==3.3.0",
     "passlib[bcrypt]==1.7.4",
     "python-dotenv==1.0.1",
+    "keyring==25.5.0; sys_platform == 'darwin'",
     "pydantic==2.10.4",
     "pydantic-settings==2.7.0",
 ]

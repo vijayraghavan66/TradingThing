@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.papertrading.broker-preview</string>
+  <key>ProgramArguments</key><array>
+    <string>__PYTHON__</string><string>-m</string><string>uvicorn</string>
+    <string>app.broker_service:app</string><string>--host</string><string>127.0.0.1</string>
+    <string>--port</string><string>8012</string><string>--no-access-log</string><string>--no-proxy-headers</string>
+  </array>
+  <key>WorkingDirectory</key><string>__BACKEND__</string>
+  <key>StandardOutPath</key><string>__STATE__/service.log</string>
+  <key>StandardErrorPath</key><string>__STATE__/service.log</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>

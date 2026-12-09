@@ -36,5 +36,5 @@ httpx==0.28.1
 # Utilities
 pydantic==2.10.4
 pydantic-settings==2.7.0
-python-keyring==25.5.0
+keyring==25.5.0; sys_platform == 'darwin'
 macos-keychain==0.1.0

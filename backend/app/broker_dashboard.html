@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>PaperTrade 2.0 Broker Preview</title>
+<main>
+<h1>PaperTrade 2.0 Broker Preview</h1>
+<p><strong>Live account: read only. Real order submission, modification and cancellation are disabled.</strong></p>
+<h2>Paper</h2><p>The existing PaperTrade dashboard and virtual accounts are unchanged. Open them through your current PaperTrade URL.</p>
+<h2>Live account data (real funds)</h2>
+<label>View <select id="view"><option>funds</option><option>profile</option><option>holdings</option><option>positions</option><option>orders</option><option>trades</option></select></label>
+<button id="read">Refresh from Upstox</button><pre id="account" aria-live="polite"></pre>
+<h2>Sandbox order ticket (no real transactions)</h2>
+<form id="ticket">
+<label>Action <select name="action"><option>place</option><option>modify</option><option>cancel</option></select></label>
+<label>Order ID (modify/cancel) <input name="order_id" maxlength="64"></label><br>
+<label>NSE instrument key (place/modify) <input name="instrument_token" placeholder="NSE_EQ|ISIN"></label>
+<label>Side <select name="transaction_type"><option>BUY</option><option>SELL</option></select></label>
+<label>Product <select name="product"><option value="D">Delivery</option><option value="I">Intraday</option></select></label>
+<label>Quantity <input name="quantity" type="number" min="1" max="100" value="1"></label>
+<label>Type <select name="order_type"><option>LIMIT</option><option>MARKET</option><option>SL</option><option>SL-M</option></select></label>
+<label>Limit <input name="price" type="number" min="0" step="0.01" value="0"></label>
+<label>Trigger <input name="trigger_price" type="number" min="0" step="0.01" value="0"></label>
+<button type="submit">Send to official sandbox</button>
+</form>
+<p>An acknowledgement is not a fill. Unknown results are not automatically retried; check the audit before making another request.</p>
+<pre id="result" aria-live="polite"></pre><button id="audit">Load sandbox audit</button><button id="pause">Pause sandbox placement and modification</button><pre id="events" aria-live="polite"></pre>
+</main><script src="/dashboard.js" defer></script></html>
