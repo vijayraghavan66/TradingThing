@@ -23,8 +23,15 @@ FEATURES = ['ret1', 'ret3', 'ret6', 'ret12', 'vol12', 'vol24', 'ema12', 'ema24',
 
 
 def panel(db, market):
-    raw = pd.read_sql_query('select symbol,ts,o,h,l,c,v from bars where market=? and ts>=? order by symbol,ts',
-                            db, params=(market, int(time.time()) - 60 * 86400))
+    cutoff = int(time.time()) - 60 * 86400
+    # Bound the NSE fit/inference working set without pruning any stored history.
+    if market == 'nse':
+        raw = pd.read_sql_query('''select * from (select symbol,ts,o,h,l,c,v from bars
+                                where market=? and ts>=? order by ts desc,symbol limit 90000)
+                                order by symbol,ts''', db, params=(market, cutoff))
+    else:
+        raw = pd.read_sql_query('select symbol,ts,o,h,l,c,v from bars where market=? and ts>=? order by symbol,ts',
+                                db, params=(market, cutoff))
     parts = []
     for _, d in raw.groupby('symbol', sort=False):
         c = d.c
@@ -110,7 +117,7 @@ def train(db, home, market, data):
             start = time.perf_counter_ns()
             m.predict(first)
             durations.append((time.perf_counter_ns()-start)/1e6)
-        cost = .009 if market == 'crypto' else .005
+        cost = .009 if market == 'crypto' else .013
         meta = dict(economics(pred, te, cost), train_rows=len(tr), train_label_end=int(tr.target.max()),
                     test_start=int(te.ts.min()), test_end=int(te.target.max()),
                     infer_ms_p50=float(np.median(durations)), worker_peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
@@ -136,21 +143,21 @@ def init_publications(db):
         unique(version,symbol,feature_ts))''')
 
 
-def save_prediction(db, version, market, symbol, ts, target, predicted, cost):
+def save_prediction(db, version, market, symbol, ts, target, predicted, cost, *, publish_nse=False):
     if not np.isfinite(predicted):
         return
     decision = 'BUY' if predicted > cost else 'SELL' if predicted < -cost else 'HOLD'
     reason = f'Forecast {predicted:.4%} versus modeled round-trip friction {cost:.4%}; research only'
     inserted = db.execute('insert or ignore into predictions values(?,?,?,?,?,?,?,?,null)',
                           (version,market,symbol,ts,target,float(predicted),decision,reason))
-    if inserted.rowcount and market == 'crypto':
+    if inserted.rowcount and (market == 'crypto' or (market == 'nse' and publish_nse)):
         db.execute('''insert into paper_publications(model,version,symbol,feature_ts,published,expires,anchor,expected)
             select v.model,v.version,b.symbol,b.ts,?, ?,b.c,? from versions v, bars b
             where v.version=? and b.market=? and b.symbol=? and b.ts=? and b.c>0''',
                    (time.time(),target+STEP,float(predicted),version,market,symbol,ts))
 
 
-def predict(db, home, market, data):
+def predict(db, home, market, data, *, publish_nse=False):
     if data.empty:
         return
     live = data.replace([np.inf, -np.inf], np.nan).dropna(subset=FEATURES).groupby('symbol').tail(1)
@@ -176,7 +183,7 @@ def predict(db, home, market, data):
             predicted = m.predict(live_unseen[FEATURES])
         with db:
             for (_, r), value in zip(live_unseen.iterrows(), predicted):
-                save_prediction(db,version,market,r.symbol,int(r.ts),int(r.target),value,meta['assumed_round_trip_cost'])
+                save_prediction(db,version,market,r.symbol,int(r.ts),int(r.target),value,meta['assumed_round_trip_cost'], publish_nse=publish_nse)
 
 
 KRONOS_VERSION = 'kronos-mini-rolling-1'
@@ -220,6 +227,39 @@ def kronos(db):
         save_prediction(db,KRONOS_VERSION,'crypto','BTC/USD',t,t+3600,out.close.iloc[-1]/hourly.c.iloc[-1]-1,.009)
 
 
+
+def kronos_nse(db, now):
+    """Frozen Mini comparator: exact five-minute NSE grid, six-step forecast."""
+    version = 'nse-kronos-mini-5m-v1'
+    end = int(now) // STEP * STEP
+    # Read only the latest context. Prefer liquid instruments with genuine volume.
+    raw = pd.read_sql_query("""select symbol,ts,o,h,l,c,v from bars where market='nse'
+                            and ts>=? and ts<? order by symbol,ts""", db,
+                            params=(end-24*STEP,end))
+    candidates = []
+    for symbol, group in raw.groupby('symbol', sort=False):
+        if (np.array_equal(group.ts.to_numpy(), np.arange(end-24*STEP,end,STEP)) and
+                not db.execute('select 1 from predictions where version=? and symbol=? and ts=?',
+                               (version,symbol,end-STEP)).fetchone()):
+            candidates.append((float((group.c*group.v).sum()),symbol,group))
+    if not candidates:
+        return
+    _, symbol, group = max(candidates, key=lambda item: item[:2])
+    from kronos_mlx import Kronos, KronosPredictor, KronosTokenizer
+    predictor = KronosPredictor(Kronos.from_pretrained('NeoQuasar/Kronos-mini'),
+                               KronosTokenizer.from_pretrained('NeoQuasar/Kronos-Tokenizer-2k'), max_context=128)
+    # Input timestamps represent IST wall-clock session times for calendar features.
+    ts = pd.to_datetime(group.ts, unit='s', utc=True).dt.tz_convert('Asia/Kolkata').dt.tz_localize(None)
+    future = pd.Series(pd.date_range(ts.iloc[-1]+pd.Timedelta(minutes=5), periods=HORIZON, freq='5min'))
+    out = predictor.predict(group.rename(columns=dict(o='open',h='high',l='low',c='close',v='volume')).reset_index(drop=True),
+                            ts.reset_index(drop=True),future,pred_len=HORIZON,sample_count=1,verbose=False)
+    with db:
+        db.execute('insert or ignore into versions values(?,?,?,?,?)',
+                   (version,'kronos-mlx','nse',int(now),json.dumps(dict(status='fixed challenger',
+                    source='Upstox V3 candles',horizon_s=HORIZON*STEP,probability_calibrated=False))))
+        save_prediction(db,version,'nse',symbol,end-STEP,end-STEP+HORIZON*STEP,
+                        out.close.iloc[-1]/group.c.iloc[-1]-1,.013,publish_nse=True)
+
 def settle(db):
     with db:
         db.execute('''update predictions as p set actual=(
@@ -255,14 +295,29 @@ if __name__ == '__main__':
     kind, path = sys.argv[1:]
     home = Path(path)
     # An earlier worker may survive an abrupt backend termination; never run two fits.
-    lock = (home/'worker.lock').open('a')
+    peer = os.getenv('PAPERTRADE_PEER_WORKER_LOCK') if kind in ('nse-train','nse-evaluate') else None
+    lock = Path(peer or home/'worker.lock').open('a')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit(11)
     with sqlite3.connect(home/'learning.db', timeout=15) as db:
         init_publications(db)
-        if kind == 'train':
+        if kind in ('nse-train', 'nse-evaluate'):
+            data = panel(db, 'nse')
+            if kind == 'nse-train':
+                settle(db)
+                if not train(db, home, 'nse', data):
+                    sys.exit(10)
+            else:
+                predict(db, home, 'nse', data, publish_nse=True)
+                try:
+                    kronos_nse(db, time.time())
+                except Exception as exc:
+                    print('NSE Kronos unavailable:', type(exc).__name__, str(exc)[:150], flush=True)
+                settle(db)
+            compare(db, home)
+        elif kind == 'train':
             if not sum(train(db, home, market, panel(db, market)) for market in ('crypto','nse')):
                 sys.exit(10)
         else:

@@ -53,6 +53,21 @@ def test_publication_is_forward_only_and_immutable():
         assert start <= published <= time.time()
 
 
+def test_nse_publication_requires_opt_in_and_does_not_replay():
+    with sqlite3.connect(':memory:') as db:
+        db.execute('create table versions(version,model)')
+        db.execute('create table bars(market,symbol,ts,c)')
+        db.execute('''create table predictions(version,market,symbol,ts,target,expected,decision,rationale,actual,
+                    unique(version,symbol,ts))''')
+        db.execute("insert into versions values('v1','lightgbm')")
+        db.executemany('insert into bars values(?,?,?,?)', [('nse','NIFTYBEES.NS',t,100) for t in (300,600)])
+        init_publications(db)
+        save_prediction(db,'v1','nse','NIFTYBEES.NS',300,2100,.02,.013)
+        save_prediction(db,'v1','nse','NIFTYBEES.NS',300,2100,.02,.013,publish_nse=True)
+        save_prediction(db,'v1','nse','NIFTYBEES.NS',600,2400,.02,.013,publish_nse=True)
+        assert db.execute('select symbol,feature_ts from paper_publications').fetchall() == [('NIFTYBEES.NS',600)]
+
+
 def test_rolling_kronos_context_is_recent_and_has_no_missing_bars():
     end = 900 * 401
     stamps = np.arange(end-48*3600,end,300)

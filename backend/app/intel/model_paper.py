@@ -1,27 +1,21 @@
-"""Forward-only Kraken spot simulation. This module has no order/executor dependency."""
+"""Forward-only multi-market paper simulation. No order/executor dependency."""
 from contextlib import closing
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING
 import json
 import math
 import sqlite3
 from pathlib import Path
 import time
 
-from app.intel.signal import COSTS
+from app.intel.paper_market import KRAKEN, UNIT
 
 MODELS = ('lightgbm', 'catboost', 'kronos-mlx')
-UNIT = 1_000_000  # ledger unit: USD microdollar
-CAPITAL = 1000 * UNIT
-LOT = 50 * UNIT
-MAX_POS = 2
-LOSS_LIMIT = 30 * UNIT
+CAPITAL = KRAKEN.capital
 DELAY = 5
 MAX_QUOTE_AGE = 15
 MAX_PUBLICATION_AGE = 90
 MAX_FEATURE_AGE = 1200
 MIN_REMAINING = 120
-FEE = Decimal(str(COSTS['crypto']['fee_side']))
-SLIP = Decimal(str(COSTS['crypto']['slip_side']))
 BUFFER = Decimal('.001')
 STOP = Decimal('.03')
 D = Decimal
@@ -32,19 +26,31 @@ def quote_at(q, now):
             and 0 <= now-q.epoch <= MAX_QUOTE_AGE and 0 < q.bid <= q.ask and q.depth > 0)
 
 
-def sale(qty, quote):
-    price = D(str(quote.bid)) * (1-SLIP)
+def sale(qty, bid, market):
+    price = market.price(D(str(bid)), 'SELL')
     gross = int(qty * price * UNIT)
-    fee = int((gross * FEE).to_integral_value(rounding=ROUND_CEILING))
+    fee = int(market.fee(gross, 'SELL'))
     return gross-fee, price, fee
 
 
 class ModelPaper:
-    def __init__(self, path, source):
+    def __init__(self, path, source, market=KRAKEN):
         self.path = Path(path)
         self.source = Path(source)
+        self.market = market
+        if self.path.resolve() == self.source.resolve():
+            raise ValueError('Paper ledger must be separate from its prediction source')
         with closing(self.connect()) as db, db:
             db.execute('pragma journal_mode=wal')
+            db.execute('create table if not exists ledger_market(name text not null)')
+            db.execute('begin immediate')
+            registered = db.execute('select name from ledger_market').fetchone()
+            legacy = db.execute("select 1 from sqlite_master where name='books'").fetchone()
+            if ((registered and registered[0] != market.name) or
+                    (not registered and legacy and market.name != 'crypto')):
+                raise ValueError('Paper ledger market mismatch')
+            if not registered:
+                db.execute('insert into ledger_market values(?)', (market.name,))
             db.executescript('''
             create table if not exists books(model text primary key,cash integer not null,created real not null);
             create table if not exists forecasts(id integer primary key, model text not null, version text not null,
@@ -64,7 +70,7 @@ class ModelPaper:
             create index if not exists model_fills on fills(model,side);
             create index if not exists unsettled_forecasts on forecasts(feature_ts) where actual is null;
             ''')
-            db.executemany('insert or ignore into books values(?,?,?)', ((m,CAPITAL,time.time()) for m in MODELS))
+            db.executemany('insert or ignore into books values(?,?,?)', ((m,market.capital,time.time()) for m in MODELS))
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=3)
@@ -108,7 +114,7 @@ class ModelPaper:
             from learning.paper_publications where id>? order by id limit 128''', (cursor,)).fetchall():
             db.execute("insert into forecasts values(?,?,?,?,?,?,?,?,?,'pending',?,null)", (*r,now+DELAY))
             self.event(db,r,now,'FORECAST','published')
-            if (r['model'] not in MODELS or not r['symbol'].endswith('/USD')
+            if (r['model'] not in MODELS or not r['symbol'].endswith(self.market.suffix)
                     or not all(map(math.isfinite,(r['published'],r['expires'],r['anchor'],r['expected'])))
                     or r['anchor'] <= 0 or r['expected'] <= -1):
                 self.reject(db,r,now,'invalid_forecast')
@@ -149,31 +155,34 @@ class ModelPaper:
         if now-f['published'] > MAX_PUBLICATION_AGE or f['expires']-now < MIN_REMAINING:
             self.reject(db,f,now,'fresh_delayed_quote_unavailable')
             return
-        if not quote_at(q,now) or q.epoch < f['due']:
+        if not self.market.entry_session(now, f['expires']):
+            self.reject(db,f,now,'session_closed_or_horizon_crosses_close')
             return
-        price = D(str(q.ask)) * (1+SLIP)
-        # Reserve two microdollars for independent upward rounding of gross and fee.
-        qty = (D(LOT-2)/UNIT/(price*(1+FEE))).quantize(D('.00000001'), rounding=ROUND_DOWN)
+        if not self.executable(q,now) or q.epoch < f['due']:
+            return
+        price = self.market.price(D(str(q.ask)), 'BUY')
+        qty = self.market.buy_size(price)
         gross = int((qty*price*UNIT).to_integral_value(rounding=ROUND_CEILING))
-        fee = int((gross*FEE).to_integral_value(rounding=ROUND_CEILING))
+        fee = int(self.market.fee(gross, 'BUY'))
         cost = gross+fee
         target_bid = D(str(f['anchor']))*(1+D(str(f['expected'])))*D(str(q.bid))/D(str(q.ask))
-        projected = qty*target_bid*(1-SLIP)*(1-FEE)*UNIT
-        net = projected/cost-1 if cost else -1
+        projected = sale(qty, target_bid, self.market)[0] if qty else 0
+        net = D(projected)/cost-1 if cost else D(-1)
         detail = dict(net=float(net),bid=q.bid,ask=q.ask,depth=q.depth,quote_at=q.epoch)
-        if q.ask > q.bid*1.002 or q.depth < LOT/UNIT or not qty:
+        if (q.ask > q.bid*(1+self.market.max_spread) or q.depth < self.market.lot/UNIT
+                or not qty or getattr(q, 'turnover', 0) < self.market.min_turnover):
             self.reject(db,f,now,'spread_or_depth',**detail)
             return
         if f['expected'] <= 0 or net <= BUFFER:
             self.reject(db,f,now,'edge_below_cost_and_buffer',**detail)
             return
         positions = db.execute('select symbol from positions where model=?',(f['model'],)).fetchall()
-        if len(positions) >= MAX_POS or any(p[0] == f['symbol'] for p in positions):
+        if len(positions) >= self.market.max_pos or any(p[0] == f['symbol'] for p in positions):
             self.reject(db,f,now,'position_limit_or_duplicate',**detail)
             return
         cash = db.execute('select cash from books where model=?',(f['model'],)).fetchone()[0]
         pnl = db.execute('select coalesce(sum(pnl),0) from fills where model=? and side=\'SELL\'',(f['model'],)).fetchone()[0]
-        if pnl <= -LOSS_LIMIT or cost > min(cash,LOT):
+        if pnl <= -self.market.loss_limit or cost > min(cash,self.market.lot):
             self.reject(db,f,now,'loss_or_cash_limit',**detail)
             return
         db.execute('update books set cash=cash-? where model=?',(cost,f['model']))
@@ -191,14 +200,18 @@ class ModelPaper:
         self.event(db,dict(model=model,id=p['forecast']),now,'EXIT_PENDING',reason,trigger_forecast=trigger)
         return True
 
+    def executable(self, quote, now):
+        return (quote_at(quote, now) and self.market.session_open(now)
+                and self.market.session_open(quote.epoch) and self.market.price(D(str(quote.bid)), 'SELL') > 0)
+
     def exit_positions(self, db, quotes, now):
         for p in db.execute('select * from positions').fetchall():
             q = quotes.get(p['symbol'])
-            valid = quote_at(q,now)
+            valid = self.executable(q,now)
             qty = D(p['quantity'])
             f = dict(model=p['model'],id=p['forecast'])
             if valid:
-                proceeds,price,fee = sale(qty,q)
+                proceeds,price,fee = sale(qty,q.bid,self.market)
             if p['exit_due'] is None:
                 reason = ('horizon' if now >= p['expires'] else
                           'net_stop' if valid and D(proceeds) <= p['cost']*(1-STOP) else None)
@@ -235,21 +248,21 @@ class ModelPaper:
                 for p in db.execute('select * from positions where model=?',(b['model'],)):
                     q = quotes.get(p['symbol'])
                     qty = D(p['quantity'])
-                    mark = (sale(qty,q)[0] if quote_at(q,now) and D(str(q.depth)) >= qty*D(str(q.bid)) else None)
+                    mark = (sale(qty,q.bid,self.market)[0] if self.executable(q,now) and D(str(q.depth)) >= qty*D(str(q.bid)) else None)
                     positions.append(dict(p,net_liquidation_value=mark))
                 equity = None if any(p['net_liquidation_value'] is None for p in positions) else b['cash']+sum(p['net_liquidation_value'] for p in positions)
-                result.append(dict(b,initial_capital=CAPITAL,equity=equity,positions=positions,
+                result.append(dict(b,initial_capital=self.market.capital,equity=equity,positions=positions,
                     realized=db.execute('select coalesce(sum(pnl),0) from fills where model=?',(b['model'],)).fetchone()[0],
                     fees=db.execute('select coalesce(sum(fee),0) from fills where model=?',(b['model'],)).fetchone()[0]))
-            versions = [dict(r) for r in db.execute('''select f.model,f.version,count(*) forecasts,count(f.actual) settled,
+            versions = [dict(r) for r in db.execute('''select f.model,f.version,f.expires-f.feature_ts-300 horizon_seconds,count(*) forecasts,count(f.actual) settled,
                 avg(abs(f.actual-f.expected)) mae,count(b.id) entries,count(s.id) exits,
                 coalesce(sum(s.pnl),0) net_realized,coalesce(sum(b.fee),0)+coalesce(sum(s.fee),0) fees
                 from forecasts f left join fills b on b.forecast=f.id and b.side='BUY'
-                left join fills s on s.forecast=f.id and s.side='SELL' group by f.model,f.version
+                left join fills s on s.forecast=f.id and s.side='SELL' group by f.model,f.version,horizon_seconds
                 order by max(f.published) desc limit 100''')]
             sql = '''select e.*,f.version,f.symbol,f.feature_ts,f.published,f.expires,f.anchor,f.expected
                      from events e join forecasts f on f.id=e.forecast'''
             rows = (db.execute(sql+' order by e.id desc limit 100').fetchall() if after is None else
                     db.execute(sql+' where e.id>? order by e.id limit 100',(after,)).fetchall())
-            return dict(paper_only=True,money_unit='USD microdollar',books=result,versions=versions,
+            return dict(paper_only=True,money_unit=self.market.money_unit,market=self.market.name,books=result,versions=versions,
                         events=[dict(r,detail=json.loads(r['detail'])) for r in rows])
