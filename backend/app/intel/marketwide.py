@@ -27,7 +27,8 @@ STRATEGIES = ('momentum', 'breakout', 'mean_reversion')
 PROFILE = 'intraday'
 CRYPTO_CAP = 41
 NSE_CAP = 2804
-NSE_BATCH = 50
+NSE_BATCH = 250
+NSE_POLL_S = 5
 TOP = 12
 TARGET_NOTIONAL = 50
 
@@ -85,6 +86,7 @@ class Scanner:
     def __init__(self):
         self.lock = threading.RLock()
         self.cycles = {}
+        self.screened_at = {'crypto': {}, 'nse': {}}
         self.metrics = {'crypto': Counter(), 'nse': Counter()}
         self.rows = {'crypto': {}, 'nse': {}}
         self.coverage = {'crypto': set(), 'nse': set()}
@@ -138,6 +140,7 @@ class Scanner:
             now = time.time()
             return {market: dict(universe=self.universe[market], observed_symbols=len(self.coverage[market]),
                                  fresh_symbols=sum(-2 <= now - r.epoch <= 60 for r in self.rows[market].values()),
+                                 screened_last_15m=sum(0 <= now - t <= 900 for t in self.screened_at[market].values()),
                                  totals=dict(self.metrics[market]), latest=self.cycles.get(market),
                                  experimental_execution=market == 'crypto' and self.execution)
                     for market in ('nse', 'crypto')}
@@ -149,8 +152,15 @@ class Scanner:
         ranked = {s: [] for s in STRATEGIES}
         with self.lock:
             fresh = [(s, r) for s, r in self.rows[market].items() if -2 <= now - r.epoch <= 60]
+            screened_at = self.screened_at[market]
+            for sym in tuple(screened_at):
+                if now - screened_at[sym] > 900 or sym not in self.rows[market]:
+                    del screened_at[sym]
             candidates = []
+            self.metrics[market]['screen_cycles'] += 1
+            self.metrics[market]['screen_observations'] += len(fresh)
             for sym, row in fresh:
+                screened_at[sym] = now
                 if row.turnover < (1_000_000 if market == 'crypto' else 5_000_000):
                     reasons['low_turnover'] += 1
                 elif market == 'crypto' and (not 0 < row.bid <= row.ask <= row.bid * 1.002 or row.depth < TARGET_NOTIONAL):
@@ -191,6 +201,8 @@ class Scanner:
                     ranked[strategy].append(dict(symbol=sym, modeled_net=net, buffered_net=conservative,
                                                  bid=row.bid, ask=row.ask, horizon_s=sig.horizon_s))
             for strategy in STRATEGIES:
+                self.metrics[market][f'evaluated:{strategy}'] += evaluated[strategy]
+                self.metrics[market][f'ranked:{strategy}'] += len(ranked[strategy])
                 ranked[strategy].sort(key=lambda x: (-x['buffered_net'] / x['horizon_s'], x['symbol']))
                 if market != 'crypto' or self.book is None:
                     continue
@@ -244,7 +256,8 @@ class Scanner:
                     self.coverage['crypto'].clear()
                 async with websockets.connect('wss://ws.kraken.com/v2', open_timeout=12, max_queue=16) as ws:
                     await ws.send(json.dumps(dict(method='subscribe', params=dict(channel='ticker', symbol=sorted(subscribed), event_trigger='bbo'))))
-                    until, next_screen = time.monotonic() + 3600, time.monotonic() + 30
+                    # Daily metadata refresh, instead of discarding warm-up every hour.
+                    until, next_screen = time.monotonic() + 86400, time.monotonic() + 30
                     while time.monotonic() < until:
                         raw = json.loads(await asyncio.wait_for(ws.recv(), 20))
                         if raw.get('success') is False:
@@ -289,7 +302,7 @@ class Scanner:
                     self.metrics['nse']['market_open'] = int(opened)
                     self.metrics['nse']['provider_authorized'] = int(bool(upstox_client.auth_valid))
                 if opened and upstox_client.auth_valid and instruments:
-                    # Start with one bulk request every 10 seconds; never enqueue catch-up work.
+                    # At most 12 calls/minute and one in flight. No catch-up queue.
                     pairs = list(instruments.items())
                     batch = dict(pairs[cursor:cursor + NSE_BATCH])
                     quotes = await upstox_client.get_quotes_by_key(batch)
@@ -302,7 +315,7 @@ class Scanner:
                         price = number(q.get('last_price'))
                         self.ingest('nse', sym, exchange_epoch(q.get('exchange_timestamp')), price, price * number(q.get('volume')))
                     await asyncio.to_thread(self.screen, 'nse')
-                    delay = 10 if quotes else 30
+                    delay = NSE_POLL_S if quotes else 30
             except Exception as exc:
                 with self.lock:
                     self.metrics['nse']['worker_errors'] += 1

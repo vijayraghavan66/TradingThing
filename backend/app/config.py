@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     APP_NAME: str = "Paper Trading Platform"
     APP_ENV: str = "development"
     DEBUG: bool = True
+    # SQL tracing prints bound ledger values; require separate explicit opt-in.
+    SQL_ECHO: bool = False
 
     # Database
     DATABASE_URL: str = "sqlite+aiosqlite:///./paper_trading.db"

@@ -8,7 +8,7 @@ set -e
 echo "🚀 Starting Paper Trading Platform..."
 
 # Get project root
-PROJECT_ROOT="/Users/vijay-25589/Projects/PaperTradingWebapp"
+PROJECT_ROOT="/path/to/PaperTradingWebapp"
 
 # Kill existing processes
 echo "📦 Cleaning up existing processes..."

@@ -37,6 +37,32 @@ async def test_broad_quote_batch_does_not_refresh_operational_feed(monkeypatch):
     assert client._last_data_update is not None
 
 
+@pytest.mark.asyncio
+async def test_bulk_research_quotes_keep_operational_limit(monkeypatch):
+    import upstox_client
+
+    client = UpstoxClient()
+    client._api_client = object()
+    calls = []
+
+    class Quotes:
+        def __init__(self, _):
+            pass
+
+        def get_full_market_quote_v3(self, **kwargs):
+            keys = kwargs['instrument_key'].split(',')
+            calls.append(len(keys))
+            return {'status': 'success', 'data': {key: {'last_price': 100} for key in keys}}
+
+    monkeypatch.setattr(upstox_client, 'MarketQuoteV3Api', Quotes)
+    instruments = {f'SYM{i}.NS': f'NSE_EQ|ISIN{i}' for i in range(250)}
+    assert not await client.get_quotes_by_key(instruments, operational=True)
+    assert len(await client.get_quotes_by_key(instruments)) == 250
+    assert not await client.get_quotes_by_key(dict(instruments, extra='NSE_EQ|EXTRA'))
+    assert calls == [250]
+    assert client._last_data_update is None
+
+
 @pytest.fixture
 def fake_feed(monkeypatch):
     import upstox_client.feeder

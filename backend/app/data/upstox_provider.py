@@ -226,8 +226,9 @@ class UpstoxClient:
         return result
 
     async def get_quotes_by_key(self, instruments: Dict[str, str], *, operational=False) -> Dict[str, Any]:
-        """Read-only quote batch keyed by official instrument tokens. Max 50 per request."""
-        if not instruments or len(instruments) > 50:
+        """Read-only quotes; operational batches stay small, research uses bulk quotes."""
+        # Upstox documents 500 keys per full quote. Keep research below that ceiling.
+        if not instruments or len(instruments) > (50 if operational else 250):
             return {}
         if not self._api_client and not await self.initialize():
             return {}
