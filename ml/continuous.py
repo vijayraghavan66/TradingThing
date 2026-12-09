@@ -22,8 +22,8 @@ MIN_ROWS = 2000
 FEATURES = ['ret1', 'ret3', 'ret6', 'ret12', 'vol12', 'vol24', 'ema12', 'ema24', 'range', 'volume']
 
 
-def panel(db, market, *, inference=False):
-    now = int(time.time())
+def panel(db, market, *, inference=False, now=None):
+    now = int(time.time()) if now is None else now
     # The longest live rolling feature needs 24 bars plus the freshness window.
     # Keep inference independent of the growing historical fit dataset.
     cutoff = now - (4 * 3600 if inference else 60 * 86400)
