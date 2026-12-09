@@ -28,3 +28,12 @@ def test_missing_future_bar_cannot_improve_the_rank_cohort():
     t = frame.ts.min()
     broken = data[~((data.symbol=='s0') & (data.ts==t+900))]
     assert t not in set(prepare(broken,'crypto',6,data.ts.max()+300).ts)
+
+
+def test_nse_unaffordable_name_does_not_invalidate_executable_peer_cohort():
+    data = bars()
+    data['ts'] += int(pd.Timestamp('2026-12-07 04:15:00Z').timestamp()) - data.ts.min()
+    data.loc[data.symbol == 's0', ['o', 'c', 'h', 'l']] *= 200
+    frame = prepare(data, 'nse', 6, data.ts.max()+300)
+    assert not frame.empty
+    assert set(frame.symbol) == {f's{i}' for i in range(1, 8)}

@@ -39,6 +39,12 @@ def prepare(bars, market, horizon, as_of, friction=1.):
     b['dispersion'] = peers.transform('std')
     b['relative'] = b.momentum-b.market
     b = b.replace([np.inf,-np.inf],np.nan).dropna(subset=FEATURES)
+    if market == 'nse':
+        from nse_product_replay import BUDGET
+        # A decision-time affordability screen, not a filter on the future open.
+        # Leave headroom for cost and price movement; any later unavailable
+        # outcome still makes the cohort incomplete.
+        b = b.loc[b.c <= float(BUDGET) * .98].copy()
     b['cohort_size'] = b.groupby('ts').symbol.transform('size')
     b['gross'] = b.exit/b.entry-1
     future_ts = g.ts.shift(-(horizon+1)).loc[b.index]
@@ -134,6 +140,7 @@ def main():
     p.add_argument('--test-days',type=int,default=5)
     p.add_argument('--as-of',type=int,default=int(time.time()))
     p.add_argument('--friction',type=float,default=1.)
+    p.add_argument('--action-screen',type=Path, help='NSE: exclude sessions with reported corporate actions; does not adjust prices')
     a = p.parse_args()
     if min(a.train_days,a.test_days) <= 0 or not .5 <= a.friction <= 5:
         p.error('Invalid research parameters')
@@ -145,8 +152,21 @@ def main():
     tz = 'Asia/Kolkata' if a.market == 'nse' else 'UTC'
     local = pd.to_datetime(bars.ts,unit='s',utc=True).dt.tz_convert(tz)
     bars = bars[local.dt.date < pd.Timestamp(a.as_of,unit='s',tz='UTC').tz_convert(tz).date()]
+    removed = None
+    if a.action_screen:
+        if a.market != 'nse':
+            p.error('Corporate-action snapshot is NSE-only')
+        snapshot = json.loads(a.action_screen.read_text())
+        coverage = snapshot['covered']
+        if set(bars.symbol) - coverage.keys():
+            p.error('Corporate-action snapshot lacks a successful response for some symbols')
+        events = {(symbol, e['date']) for symbol, meta in coverage.items() for e in meta['events']}
+        omit = [key in events for key in zip(bars.symbol, local.loc[bars.index].dt.strftime('%Y-%m-%d'))]
+        removed = sum(omit)
+        bars = bars.loc[~np.array(omit, dtype=bool)]
     frame = prepare(bars,a.market,a.horizon,a.as_of,a.friction)
-    print(json.dumps(dict(bars=len(bars), rows=len(frame), days=frame.day.nunique(), folds=evaluate(frame,a.train_days,a.test_days)),allow_nan=False))
+    print(json.dumps(dict(bars=len(bars), action_bars_excluded=removed, rows=len(frame), days=frame.day.nunique(),
+                          folds=evaluate(frame,a.train_days,a.test_days)),allow_nan=False))
 
 
 if __name__ == '__main__':
