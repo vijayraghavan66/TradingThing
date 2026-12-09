@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 
 from app.intel.model_paper import MODELS, ModelPaper
-from app.intel.nse_model_worker import candles, instruments, quotes
+from app.intel.nse_model_worker import Worker, candles, instruments, quotes
 from app.intel.paper_market import NSE
 
 
@@ -80,3 +80,26 @@ def test_nse_entry_rejects_crossing_close_and_future_session():
     assert NSE.entry_session(NOON, NOON+1800)
     assert not NSE.entry_session(close-600, close-30)
     assert not NSE.entry_session(NOON, NOON+86400)
+
+
+def test_evaluation_does_not_depend_on_peer_heartbeat(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    started = []
+    lock = tmp_path/'peer.lock'
+    lock.touch()  # No peer learning database or heartbeat.
+    monkeypatch.setenv('PAPERTRADE_PEER_WORKER_LOCK', str(lock))
+    monkeypatch.setattr('app.intel.nse_model_worker.subprocess.Popen',
+                        lambda argv, env: started.append((argv, env)) or SimpleNamespace(poll=lambda: 11))
+    worker = Worker(tmp_path, '/unused/python')
+    try:
+        worker.next_train = NOON+86400
+        worker.schedule(NOON, True)
+        assert started[0][0][-2] == 'nse-evaluate'
+        assert started[0][1]['PAPERTRADE_PEER_WORKER_LOCK'] == str(lock)
+        worker.schedule(NOON+8, True)
+        assert worker.next_eval == NOON+23 and len(started) == 1
+        worker.schedule(NOON+23, True)
+        assert len(started) == 2
+    finally:
+        worker.client.close()

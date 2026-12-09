@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from decimal import Decimal as D, ROUND_DOWN, ROUND_UP
 from typing import Callable
 
+from app.intel.nse_equity_costs import delivery_order
+
 UNIT = 1_000_000
 
 
@@ -51,12 +53,9 @@ class PaperMarket:
         """Return monetary microunits. NSE uses conservative delivery costs even for intraday closes."""
         if self.name == 'crypto':
             return (gross * D('.004')).to_integral_value(rounding=ROUND_UP)
-        # Fixed brokerage, exchange/SEBI/IPFT, GST, STT, buy stamp and sell DP.
-        # Equity delivery STT is also applied to ETFs as a conservative assumption.
-        value = D(gross) / UNIT
-        taxable = D(20) + value * D('.0000317') + (D(20) if side == 'SELL' else 0)
-        duties = value * (D('.00115') if side == 'BUY' else D('.001'))
-        return (taxable * D('1.18') + duties).quantize(D('.01'), rounding=ROUND_UP) * UNIT
+        # Keep the live book's conservative delivery policy, including the
+        # equity-STT proxy for ETFs until fund-specific tariffs are validated.
+        return delivery_order(D(gross) / UNIT, side) * UNIT
 
     def buy_size(self, price):
         if self.name == 'crypto':

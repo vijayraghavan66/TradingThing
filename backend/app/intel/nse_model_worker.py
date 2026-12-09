@@ -115,7 +115,6 @@ class Worker:
         self.child = None
         self.child_kind = None
         self.job_status = {}
-        self.peer_db = Path(os.environ['PAPERTRADE_PEER_WORKER_LOCK']).parent / 'learning.db'
         self.metrics = dict(bulk_calls=0, candle_calls=0, failures=0, fresh_quotes=0)
         self.cycle_seen = set()
         self.previous_scan_quotes = 0
@@ -225,7 +224,12 @@ class Worker:
             self.job_status[self.child_kind] = dict(finished=now,exit_code=rc)
             if rc == 0 and self.child_kind == 'nse-train':
                 (self.home/'last-training').touch()
-            if rc not in (0,10):
+            if rc == 11:  # The peer acquired the shared learner lock first.
+                if self.child_kind == 'nse-evaluate':
+                    self.next_eval = now+15
+                else:
+                    self.next_train = now+60
+            elif rc not in (0,10):
                 print(f'{self.child_kind} exited {rc}',flush=True)
             self.child = None
         # No parallel estimator fits; train outside the trading session, except first bootstrap if needed.
@@ -238,15 +242,8 @@ class Worker:
             self.next_eval = now+90
         else:
             return
-        # Give the original learner its scheduled window before taking the shared lock.
-        with closing(sqlite3.connect(self.peer_db.resolve().as_uri()+'?mode=ro', uri=True)) as db:
-            peer = db.execute("select finished from jobs where kind='evaluate'").fetchone()
-        if not peer or not peer[0] or not 0 <= now-peer[0] < 120:
-            if kind == 'nse-evaluate':
-                self.next_eval = now+15
-            else:
-                self.next_train = now+15
-            return
+        # The learner subprocess arbitrates using the shared exclusive lock.
+        # A missing, failed or stale peer job must not block NSE indefinitely.
         env = {k:os.environ[k] for k in ('HOME','PATH','TMPDIR','LANG','HF_HOME','PAPERTRADE_PEER_WORKER_LOCK') if k in os.environ}
         env.update(OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',VECLIB_MAXIMUM_THREADS='1',MKL_NUM_THREADS='1',HF_HUB_OFFLINE='1')
         # Share the existing learner's lock without running against its database.
