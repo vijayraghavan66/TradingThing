@@ -403,3 +403,6 @@ async def system_status():
         "ai": ai_info,
         "health": "healthy",
     }
+
+from app.api import mission_control
+app.include_router(mission_control.router, prefix='/api/system', tags=['Mission Control'])

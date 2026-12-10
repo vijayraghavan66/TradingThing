@@ -17,8 +17,9 @@ import Backtesting from "@/components/Backtesting"
 import Reports from "@/components/Reports"
 import SettingsView from "@/components/SettingsView"
 import Monitoring from "@/components/Monitoring"
+import MissionControl from "@/components/MissionControl"
 
-type View = "overview" | "markets" | "ai" | "positions" | "trades" | "strategies" | "backtesting" | "reports" | "health" | "monitoring" | "settings"
+type View = "mission" | "overview" | "markets" | "ai" | "positions" | "trades" | "strategies" | "backtesting" | "reports" | "health" | "monitoring" | "settings"
 
 interface EngineState {
   nseAuto: boolean; nseRunning: boolean; nseScanCount: number; nseTradesPlaced: number
@@ -45,7 +46,7 @@ export default function Dashboard() {
   const [market, setMarket] = useState<"nse" | "crypto">("nse")
   useEffect(() => { if (localStorage.getItem('papertrade.market') === 'crypto') setMarket('crypto') }, [])
   const selectMarket = (value: 'nse' | 'crypto') => { localStorage.setItem('papertrade.market',value);setMarket(value) }
-  const [activeView, setActiveView] = useState<View>("overview")
+  const [activeView, setActiveView] = useState<View>("mission")
   const [primary, setPrimary] = useState<SwingId | 'operational'>('operational')
   useEffect(() => {
     const saved = localStorage.getItem('papertrade.homePortfolio')
@@ -117,6 +118,7 @@ export default function Dashboard() {
       onNavigate={setActiveView}
       market={market} onMarket={selectMarket}
     >
+      {activeView === "mission" && <MissionControl />}
       {activeView === 'overview' && <>
         <div className="work-panel-head"><label>Home portfolio{' '}
           <select className="input-field" value={primary} onChange={e => {

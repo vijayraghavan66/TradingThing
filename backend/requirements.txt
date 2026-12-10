@@ -39,3 +39,4 @@ pydantic==2.10.4
 pydantic-settings==2.7.0
 keyring==25.5.0; sys_platform == 'darwin'
 macos-keychain==0.1.0
+psutil==7.2.2
