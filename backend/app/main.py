@@ -103,6 +103,8 @@ from app.api.intel import router as intel_router
 app.include_router(intel_router, prefix="/api/intel", tags=["Intelligence"])
 app.include_router(performance.router, prefix='/api/performance', tags=['Performance'])
 app.include_router(terminal_status.router, prefix='/api/system', tags=['System'])
+from app.api import mission_control
+app.include_router(mission_control.router, prefix='/api/system', tags=['Mission Control'])
 
 
 @app.get("/")

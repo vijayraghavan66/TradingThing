@@ -1,0 +1,302 @@
+"""Mission Control: read-only runtime telemetry projection.
+
+Every count is derived from live worker status files, launchd process state and
+ledgers. A running process is NOT considered healthy unless its status file is
+fresh and reports no error; it is NOT considered active unless telemetry shows
+quotes, evaluations, pending orders or open positions.
+
+Independent virtual books are never summed into a single capital figure.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import time
+from contextlib import closing
+from pathlib import Path
+
+import psutil
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+router = APIRouter()
+
+HOME = Path.home()
+SUPPORT = HOME / 'Library/Application Support/PaperTrade'
+PIPELINE = HOME / 'Projects/TradingThing-pipeline/backend/var'
+BACKEND = Path(__file__).resolve().parents[2]
+
+# label, launchd service, status file, kind, money scale (units per currency unit), currency, frozen
+WORKERS = [
+    ('Swing NSE trend', 'swing-nse', SUPPORT / 'swing-forward-nse/status.json', 'swing', 1e6, 'INR', True),
+    ('Swing Kraken breakout', 'swing-kraken', SUPPORT / 'swing-forward-kraken/status.json', 'swing', 1e6, 'USD', True),
+    ('Swing NSE sector-relative v1', 'swing-nse-sector-v1', SUPPORT / 'swing-forward-nse-sector-v1/status.json', 'swing', 1e6, 'INR', True),
+    ('NSE intraday models', 'nse-intraday', PIPELINE / 'nse-intraday/status.json', 'books', 1e6, 'INR', False),
+    ('NSE model paper', 'nse-model', PIPELINE / 'nse-model/status.json', 'books', 1e6, 'INR', False),
+    ('NSE cross-section rotation', 'nse-cross-section', SUPPORT / 'nse-cross-section/status.json', 'books', 1e6, 'INR', False),
+    ('NSE ensemble', 'nse-ensemble', PIPELINE / 'nse-ensemble/status.json', 'books', 1e6, 'INR', False),
+    ('NSE profit protection', 'nse-profit-protection', SUPPORT / 'profit-protection/state.json', 'protection', 1.0, 'INR', False),
+    ('Decision-time crypto', 'decision-time-crypto', SUPPORT / 'decision-time/crypto/status.json', 'shadow', None, None, False),
+    ('Decision-time NSE', 'decision-time-nse', SUPPORT / 'decision-time/nse/status.json', 'shadow', None, None, False),
+    ('Decision-time NSE stream', 'decision-time-nse-stream', SUPPORT / 'decision-time/nse-stream/status.json', 'shadow', None, None, False),
+    ('Entry shadow crypto', 'entry-shadow-crypto', SUPPORT / 'entry-shadow/crypto/status.json', 'shadow', None, None, False),
+    ('Entry shadow NSE', 'entry-shadow-nse', SUPPORT / 'entry-shadow/nse/status.json', 'shadow', None, None, False),
+]
+EXTRA_WORKERS = SUPPORT / 'mission-control/workers.json'  # optional registry for new experiments
+STALE_SECONDS = 180
+PREFIX = 'com.papertrading.'
+
+
+def launchd_pids() -> dict[str, int | None]:
+    try:
+        out = subprocess.run(['launchctl', 'list'], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    pids = {}
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) == 3 and parts[2].startswith(PREFIX):
+            pids[parts[2][len(PREFIX):]] = int(parts[0]) if parts[0].isdigit() else None
+    return pids
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text()), path.stat().st_mtime
+    except (OSError, ValueError):
+        return None, None
+
+
+def status_time(d: dict, mtime: float | None) -> float | None:
+    for key in ('at', 'updated_at', 'updated'):
+        if isinstance(d.get(key), (int, float)):
+            return float(d[key])
+    return mtime
+
+
+def book_rows(kind: str, d: dict, scale: float | None, currency: str | None, label: str, frozen: bool):
+    rows = []
+    if kind == 'swing':
+        for name, b in (d.get('books') or {}).items():
+            initial = None
+            rows.append(dict(name=f'{label} / {name}', equity=b['equity'] / scale, cash=b['cash'] / scale,
+                             realized=b['realized'] / scale, fees=b['fees'] / scale, positions=b['positions'],
+                             fills=b['fills'], closes=b['closes'], return_net=b.get('return_net'),
+                             win_rate=b.get('win_rate'), profit_factor=b.get('profit_factor'),
+                             drawdown=b.get('sampled_drawdown'), initial=initial, currency=currency, frozen=frozen))
+    elif kind == 'books':
+        versions = {v['model']: v for v in d.get('versions') or []}
+        for b in d.get('books') or []:
+            v = versions.get(b['model'], {})
+            initial = b['initial_capital'] / scale
+            equity = b['equity'] / scale
+            rows.append(dict(name=f"{label} / {b['model']}", equity=equity, cash=b['cash'] / scale,
+                             realized=b['realized'] / scale, fees=b['fees'] / scale, positions=len(b['positions']),
+                             fills=(v.get('entries') or 0) + (v.get('exits') or 0), closes=v.get('exits') or 0,
+                             return_net=equity / initial - 1 if initial else None, initial=initial,
+                             currency=currency, frozen=frozen))
+    elif kind == 'protection':
+        books = d.get('books') or {}
+        for name, r in (d.get('results') or {}).items():
+            b = books.get(name, {})
+            start = b.get('start')
+            rows.append(dict(name=f'{label} / {name}', equity=r['equity'], cash=float(b.get('cash') or 0),
+                             realized=None, fees=r.get('fees', 0), positions=sum(1 for q in (b.get('qty') or {}).values() if q),
+                             fills=r.get('buys', 0) + r.get('sells', 0), closes=r.get('sells', 0),
+                             return_net=r['equity'] / start - 1 if start else None, initial=start,
+                             pending=1 if b.get('pending') else 0, drawdown=r.get('drawdown_pct'),
+                             currency=currency, frozen=frozen))
+    return rows
+
+
+def classify(label, service, path, kind, scale, currency, frozen, pids, now):
+    d, mtime = read_json(path)
+    pid = pids.get(service)
+    loaded = service in pids
+    w = dict(label=label, service=service, kind=kind, frozen=frozen, pid=pid, loaded=loaded,
+             status_file=str(path), books=[], errors=[], phase='unknown')
+    if d is None:
+        w.update(health='stopped' if not pid else 'unhealthy', phase='no_telemetry', age_s=None)
+        w['errors'].append('status file missing or unreadable')
+        return w
+    at = status_time(d, mtime)
+    age = now - at if at else None
+    w['age_s'] = round(age, 1) if age is not None else None
+    err = d.get('error') or d.get('model_error') or (d.get('errors') or None)
+    if err:
+        w['errors'].append(str(err)[:300])
+    if not pid:
+        w['health'] = 'stopped'
+    elif err:
+        w['health'] = 'unhealthy'
+    elif age is None or age > STALE_SECONDS:
+        w['health'] = 'degraded'
+        w['errors'].append(f'status stale ({int(age or -1)}s)')
+    else:
+        w['health'] = 'healthy'
+    if scale:
+        w['books'] = book_rows(kind, d, scale, currency, label, frozen)
+    fresh = d.get('fresh_quotes', d.get('quotes', d.get('recent_scan_quotes', 0))) or 0
+    w['fresh_quotes'] = fresh
+    positions = sum(b['positions'] for b in w['books'])
+    pending = len(d.get('next_pending') or []) + sum(b.get('pending', 0) for b in w['books'])
+    events = d.get('events') or []
+    recent_eval = sum(1 for e in events if isinstance(e, dict) and e.get('at') and now - e['at'] < 900
+                      and e.get('action') in ('FORECAST', 'HOLD', 'ENTRY', 'EXIT', 'REJECT', 'BUY', 'SELL'))
+    w.update(open_positions=positions, pending_orders=pending, recent_evaluations=recent_eval,
+             jobs=len(d.get('jobs') or {}), session_open=d.get('session_open', d.get('market_open')),
+             paused=d.get('paused') or [])
+    if w['health'] in ('stopped', 'unhealthy'):
+        w['phase'] = 'inactive'
+    elif positions:
+        w['phase'] = 'managing'
+    elif pending:
+        w['phase'] = 'waiting'
+    elif recent_eval:
+        w['phase'] = 'evaluating'
+    elif fresh:
+        w['phase'] = 'scanning'
+    else:
+        w['phase'] = 'idle'  # alive but no market input: not counted as trading
+    w['latency'] = {k: v for k, v in (d.get('metrics') or {}).items() if isinstance(v, dict) and 'p50' in v}
+    w['recent_events'] = [e for e in events[-25:] if isinstance(e, dict)]
+    if pid:
+        try:
+            p = psutil.Process(pid)
+            with p.oneshot():
+                w['resources'] = dict(cpu_pct=p.cpu_percent(interval=None), rss_mib=round(p.memory_info().rss / 2**20, 1),
+                                      threads=p.num_threads(), uptime_s=round(now - p.create_time()))
+        except psutil.Error:
+            pass
+    return w
+
+
+def operational_benchmark():
+    path = BACKEND / 'paper_trading.db'
+    try:
+        with closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2)) as cx:
+            p = cx.execute('select initial_capital,current_capital,cash_balance,unrealized_pnl,realized_pnl,'
+                           'total_entry_costs,total_exit_costs from portfolios where id=1').fetchone()
+            n = cx.execute('select count(*) from trades where portfolio_id=1').fetchone()[0]
+            v = cx.execute('select count(*) from positions where portfolio_id=1 and quantity>0').fetchone()[0]
+            # Latest marked valuation (paise) is authoritative; portfolios.current_capital is only updated on fills.
+            mark = cx.execute("select observed_at,equity,cash,realized,unrealized,initial from portfolio_valuations "
+                              "where market='nse' and portfolio_id=1 order by bucket desc limit 1").fetchone()
+    except sqlite3.Error as exc:
+        return dict(name='Original operational (benchmark)', error=str(exc))
+    initial, current, cash, unreal, real, ec, xc = p
+    marked_at = None
+    if mark:
+        marked_at, current, cash, real, unreal, initial = mark[0], *(x / 100 for x in mark[1:])
+    return dict(name='Original operational (benchmark)', equity=current, cash=cash, realized=real,
+                unrealized=unreal, fees=ec + xc, positions=v, fills=n, closes=None, initial=initial,
+                return_net=current / initial - 1 if initial else None, currency='INR', frozen=True, benchmark=True,
+                marked_at=marked_at)
+
+
+def extra_registry():
+    d, _ = read_json(EXTRA_WORKERS)
+    out = []
+    for e in d or []:
+        try:
+            out.append((e['label'], e['service'], Path(e['status']), e.get('kind', 'books'),
+                        e.get('scale', 1e6), e.get('currency', 'INR'), False))
+        except (KeyError, TypeError):
+            continue
+    return out
+
+
+MICRO_STATE = SUPPORT / 'microstructure/kraken'
+
+
+def micro_ledger():
+    return closing(sqlite3.connect(f"file:{MICRO_STATE / 'ledger.sqlite3'}?mode=ro", uri=True, timeout=2))
+
+
+@router.get('/mission-control/strategy/{book}')
+def strategy_detail(book: str):
+    """Detailed view for microstructure books (fills, fees/slippage, holding, equity curve)."""
+    try:
+        with micro_ledger() as cx:
+            if not cx.execute('select 1 from books where name=?', (book,)).fetchone():
+                raise HTTPException(404, 'unknown book')
+            fills = cx.execute('select symbol,side,qty,price,liquidity,fee,slippage,at,purpose,reason,pnl,hold_s '
+                               'from fills where book=? order by id desc limit 200', (book,)).fetchall()
+            eq = cx.execute('select at,equity from equity where book=? order by at', (book,)).fetchall()
+            rej = cx.execute('select reason,n from rejections where book=? order by n desc', (book,)).fetchall()
+            agg = cx.execute('select count(*),sum(fee),sum(slippage),sum(case when pnl>0 then 1 else 0 end),'
+                             'sum(case when pnl<=0 then 1 else 0 end),avg(hold_s),sum(case when pnl>0 then pnl end),'
+                             "sum(case when pnl<0 then -pnl end) from fills where book=?", (book,)).fetchone()
+    except sqlite3.Error as exc:
+        raise HTTPException(503, f'ledger unavailable: {exc}')
+    keys = ('symbol', 'side', 'qty', 'price', 'liquidity', 'fee', 'slippage', 'at', 'purpose', 'reason', 'pnl', 'hold_s')
+    day, week = time.time() - 86400, time.time() - 7 * 86400
+    def change(since):
+        pts = [e for a, e in eq if a >= since]
+        return (pts[-1] - pts[0]) / 1e6 if len(pts) > 1 else 0.0
+    n, fee, slip, wins, losses, hold, gp, gl = agg
+    return dict(book=book, market_driven=True, fills=[dict(zip(keys, f)) for f in fills],
+                equity=[dict(at=a, equity=e / 1e6) for a, e in eq[-1440:]],
+                rejections=[dict(reason=r, n=k) for r, k in rej],
+                summary=dict(fills=n, fees=(fee or 0) / 1e6, slippage=(slip or 0) / 1e6, wins=wins or 0, losses=losses or 0,
+                             avg_hold_s=hold, profit_factor=(gp / gl) if gl else None,
+                             daily=change(day), weekly=change(week), overall=(eq[-1][1] - 1e9) / 1e6 if eq else 0.0))
+
+
+class PauseRequest(BaseModel):
+    book: str
+    paused: bool
+
+
+@router.post('/mission-control/pause')
+def pause(req: PauseRequest):
+    """Pause stops NEW entries only; open positions continue to be managed and exited."""
+    known = {s.name for s in __import__('app.experiments.scalper', fromlist=['SPECS']).SPECS}
+    if req.book not in known:
+        raise HTTPException(400, 'pause supported for microstructure experiments only; frozen/incumbent workers are not controllable here')
+    path = MICRO_STATE / 'control.json'
+    d, _ = read_json(path)
+    paused = set((d or {}).get('paused', []))
+    (paused.add if req.paused else paused.discard)(req.book)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(dict(paused=sorted(paused))))
+    os.replace(tmp, path)
+    return dict(paused=sorted(paused))
+
+
+@router.get('/mission-control')
+def mission_control():
+    now = time.time()
+    pids = launchd_pids()
+    workers = [classify(*spec, pids, now) for spec in WORKERS + extra_registry()]
+    books = [b for w in workers for b in w['books']]
+    bench = operational_benchmark()
+    traded = [b for b in books if b.get('fills')]
+    health = lambda h: sum(1 for w in workers if w['health'] == h)
+    phase = lambda p: sum(1 for w in workers if w['phase'] == p)
+    vm = psutil.virtual_memory()
+    services = sorted(pids)
+    counts = dict(
+        configured_strategies=len(workers),
+        launchd_services=len(services),
+        running_workers=sum(1 for w in workers if w['pid']),
+        healthy=health('healthy'), degraded=health('degraded'), unhealthy=health('unhealthy'), stopped=health('stopped'),
+        scanning=phase('scanning'), evaluating=phase('evaluating'), waiting=phase('waiting'),
+        managing=phase('managing'), idle=phase('idle'),
+        pending_orders=sum(w.get('pending_orders', 0) for w in workers),
+        training_jobs=sum(w.get('jobs', 0) for w in workers),
+        open_positions=sum(b['positions'] for b in books) + (bench.get('positions') or 0),
+        completed_trades=sum(b.get('closes') or 0 for b in books),
+        portfolios=len(books) + 1,
+        profitable_portfolios=sum(1 for b in traded if (b.get('return_net') or 0) > 0),
+        losing_portfolios=sum(1 for b in traded if (b.get('return_net') or 0) < 0),
+        untraded_portfolios=len(books) - len(traded),
+        worker_errors=sum(len(w['errors']) for w in workers),
+        workers_with_fresh_quotes=sum(1 for w in workers if w.get('fresh_quotes')),
+    )
+    return dict(at=now, counts=counts, workers=workers, books=books, benchmark=bench,
+                system=dict(cpu_pct=psutil.cpu_percent(interval=None), ram_pct=vm.percent,
+                            ram_used_gib=round(vm.used / 2**30, 2), load=os.getloadavg()),
+                note='Virtual books are independent and are never aggregated into available capital.')
