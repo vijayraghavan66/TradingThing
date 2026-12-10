@@ -4,6 +4,8 @@ import { useEffect, useState, useCallback } from "react"
 import { usePortfolio } from "@/contexts/PortfolioContext"
 import AppShell from "@/components/AppShell"
 import TerminalOverview from "@/components/TerminalOverview"
+import SwingOverview from "@/components/SwingOverview"
+import { isSwingId, swingNames, type SwingId } from "@/lib/swing-home"
 import TerminalStatus from "@/components/TerminalStatus"
 import Markets from "@/components/Markets"
 import AIIntelligence from "@/components/AIIntelligence"
@@ -44,6 +46,11 @@ export default function Dashboard() {
   useEffect(() => { if (localStorage.getItem('papertrade.market') === 'crypto') setMarket('crypto') }, [])
   const selectMarket = (value: 'nse' | 'crypto') => { localStorage.setItem('papertrade.market',value);setMarket(value) }
   const [activeView, setActiveView] = useState<View>("overview")
+  const [primary, setPrimary] = useState<SwingId | 'operational'>('operational')
+  useEffect(() => {
+    const saved = localStorage.getItem('papertrade.homePortfolio')
+    if (isSwingId(saved)) setPrimary(saved)
+  }, [])
 
   const apiUrl = process.env.NEXT_PUBLIC_API_URL || "/api"
 
@@ -110,7 +117,19 @@ export default function Dashboard() {
       onNavigate={setActiveView}
       market={market} onMarket={selectMarket}
     >
-      {activeView === "overview" && <TerminalOverview market={market} inspect={()=>setActiveView('health')} engine={market==='nse' ? !eng.nseAuto?'Disabled': !eng.marketOpen?'Waiting for session':eng.nseRunning?'Scanning':'Waiting for data' : !eng.cryptoAuto?'Disabled':eng.cryptoRunning?'Scanning':'Waiting for data'} />}
+      {activeView === 'overview' && <>
+        <div className="work-panel-head"><label>Home portfolio{' '}
+          <select className="input-field" value={primary} onChange={e => {
+            const value = isSwingId(e.target.value) ? e.target.value : 'operational'
+            localStorage.setItem('papertrade.homePortfolio', value)
+            setPrimary(value)
+          }}>
+            <option value="operational">{market === 'nse' ? 'Original NSE benchmark' : 'Original Kraken portfolio'}</option>
+            {Object.entries(swingNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select>
+        </label></div>
+        {primary === 'operational' ? <TerminalOverview market={market} inspect={()=>setActiveView('health')} engine={market==='nse' ? !eng.nseAuto?'Disabled': !eng.marketOpen?'Waiting for session':eng.nseRunning?'Scanning':'Waiting for data' : !eng.cryptoAuto?'Disabled':eng.cryptoRunning?'Scanning':'Waiting for data'} /> : <SwingOverview key={primary} id={primary} />}
+      </>}
       {activeView === "markets" && <Markets key={market} market={market} />}
       {activeView === "ai" && <AIIntelligence />}
       {activeView === "positions" && <TerminalPositions market={market} />}
