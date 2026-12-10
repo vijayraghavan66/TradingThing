@@ -97,6 +97,21 @@ export default function MissionControl() {
         <Stat label="RAM" value={`${data.system.ram_pct}%`} />
         <Stat label="Load (1m)" value={data.system.load[0].toFixed(2)} />
       </div>
+      {data.schedule && !data.schedule.error && (
+        <Card className="p-4" data-testid="swing-schedule">
+          <h2 className="mb-2 font-medium">Next scheduled frozen swing evaluations</h2>
+          <table className="w-full text-xs"><thead><tr className="text-left text-muted-foreground"><th>Worker</th><th>Next evaluation (local)</th><th>In</th><th>Window</th><th>Following</th><th>Cadence</th></tr></thead>
+            <tbody>{Object.entries(data.schedule).map(([svc, s]: [string, any]) => (
+              <tr key={svc} data-testid={`schedule-${svc}`}>
+                <td>{svc}</td>
+                <td>{s.next ? new Date(s.next * 1000).toLocaleString() : (s.reason || "—")}</td>
+                <td>{s.in_window ? "in window now" : s.next ? ago(s.next - data.at) : "—"}</td>
+                <td>{s.window_s ? `${s.window_s / 60} min` : "—"}</td>
+                <td>{s.following ? new Date(s.following * 1000).toLocaleDateString() : "—"}</td>
+                <td>every {s.cadence_sessions} sessions ({s.market})</td>
+              </tr>))}</tbody></table>
+        </Card>
+      )}
       <p className="text-xs text-muted-foreground">{data.note} A running process counts as healthy only with fresh, error-free telemetry; it counts as trading only when it has market input, evaluations, orders or positions.</p>
 
       <Card className="p-4">
@@ -164,7 +179,7 @@ export default function MissionControl() {
       {microStatus?.learning && (
         <Card className="p-4" data-testid="learning-progress">
           <h2 className="mb-2 font-medium">Learning progress (non-overlapping, settled, chronological labels)</h2>
-          <table className="w-full text-xs"><thead><tr className="text-left text-muted-foreground"><th>Book</th><th>Best state obs / required</th><th>Total labels</th><th>States ready</th><th>OOS accuracy (n)</th><th>Expected net</th><th>Eligible</th><th>Top rejections</th></tr></thead>
+          <table className="w-full text-xs"><thead><tr className="text-left text-muted-foreground"><th>Book</th><th>Best state obs / required</th><th>Total labels</th><th>States ready</th><th>OOS accuracy (n)</th><th>Expected net</th><th>Pre-cost edge (t, n)</th><th>Eligible</th><th>Top rejections</th></tr></thead>
             <tbody>{Object.entries(microStatus.learning).map(([name, l]: [string, any]) => (
               <tr key={name} data-testid={`learning-${name}`} className="cursor-pointer" onClick={() => setSelected(`Kraken microstructure / ${name}`)}>
                 <td>{name}</td>
@@ -173,6 +188,7 @@ export default function MissionControl() {
                 <td>{l.states_ready} / {l.states}</td>
                 <td>{l.accuracy == null ? "—" : pct(l.accuracy)} ({l.scored})</td>
                 <td>{l.best_current?.expected_net == null ? "—" : pct(l.best_current.expected_net)}</td>
+                <td>{l.gross?.mean == null ? "—" : `${(l.gross.mean * 1e4).toFixed(2)} bp (t=${l.gross.t?.toFixed(1) ?? "—"}, ${l.gross.n})`}</td>
                 <td className={l.entry_eligible ? "text-emerald-500" : "text-muted-foreground"}>{l.entry_eligible ? "yes" : "no"}</td>
                 <td>{(l.rejections || []).slice(0, 2).map((r: Row) => `${r.reason} ×${r.n}`).join(" · ") || "—"}</td>
               </tr>))}</tbody></table>

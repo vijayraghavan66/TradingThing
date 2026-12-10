@@ -200,6 +200,54 @@ def operational_benchmark():
                 marked_at=marked_at)
 
 
+SWING_HOMES = {'swing-nse': ('swing-forward-nse', 'nse', 20), 'swing-kraken': ('swing-forward-kraken', 'kraken', 10),
+               'swing-nse-sector-v1': ('swing-forward-nse-sector-v1', 'nse', 20)}
+SWING_WINDOW_S = 900
+
+
+def next_swing_evaluations(now: float | None = None, horizon_days: int = 60):
+    """Exact next scheduled evaluation per frozen swing book, recomputed with the SAME rule the workers use
+    (`ml/swing_forward.schedule`): sessions after `started`, every `cadence`-th session open; NSE opens from the
+    verified calendar (09:15 IST), Kraken at 00:00 UTC. Read-only; returns None when the calendar is unknown."""
+    from datetime import datetime, time as dtime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+    from app.core.market_calendar import _calendar
+    ist, utc = ZoneInfo('Asia/Kolkata'), timezone.utc
+    now = now or time.time()
+    out = {}
+    for service, (home, market, cadence) in SWING_HOMES.items():
+        d, _ = read_json(SUPPORT / home / 'status.json')
+        started = (d or {}).get('started')
+        if not started:
+            out[service] = dict(next=None, reason='status_unavailable'); continue
+        tz = ist if market == 'nse' else utc
+        day = datetime.fromtimestamp(started, tz).date()
+        ticks, unknown = [], False
+        for i in range(400):
+            dd = day + timedelta(days=i)
+            if market == 'kraken':
+                t = datetime.combine(dd, dtime.min, utc).timestamp()
+            else:
+                bounds, _ = _calendar(dd)
+                if bounds is None:
+                    unknown = True; break
+                if not bounds:
+                    continue
+                t = datetime.combine(dd, bounds[0][0], ist).timestamp()
+            if t > started:
+                ticks.append(t)
+            if len(ticks) > cadence * 3 and ticks[-1] > now + horizon_days * 86400:
+                break
+        due = ticks[::cadence]
+        upcoming = [t for t in due if t + SWING_WINDOW_S > now]
+        out[service] = dict(market=market, cadence_sessions=cadence, window_s=SWING_WINDOW_S,
+                            next=upcoming[0] if upcoming else None,
+                            following=upcoming[1] if len(upcoming) > 1 else None,
+                            in_window=bool(upcoming and upcoming[0] <= now),
+                            reason=None if upcoming else ('calendar_unavailable' if unknown else 'beyond_horizon'))
+    return out
+
+
 def extra_registry():
     d, _ = read_json(EXTRA_WORKERS)
     out = []
@@ -351,7 +399,14 @@ def mission_control():
         unmarked_portfolios=sum(1 for b in books if b.get('equity') is None),
         workers_with_fresh_quotes=sum(1 for w in workers if w.get('fresh_quotes')),
     )
-    return dict(at=now, counts=counts, workers=workers, books=books, benchmark=bench,
+    try:
+        schedule = next_swing_evaluations(now)
+    except Exception as exc:   # schedule display must never break telemetry
+        schedule = dict(error=f'{type(exc).__name__}: {exc}'[:200])
+    for w in workers:
+        if w['service'] in schedule:
+            w['next_evaluation'] = schedule[w['service']]
+    return dict(at=now, counts=counts, workers=workers, books=books, benchmark=bench, schedule=schedule,
                 system=dict(cpu_pct=psutil.cpu_percent(interval=None), ram_pct=vm.percent,
                             ram_used_gib=round(vm.used / 2**30, 2), load=os.getloadavg()),
                 note='Virtual books are independent and are never aggregated into available capital.')

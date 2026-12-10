@@ -10,7 +10,7 @@ const nextConfig = {
       { source: '/execution/api/:path*', destination: 'http://127.0.0.1:8012/execution/api/:path*' },
       {
         source: "/api/:path*",
-        destination: "http://127.0.0.1:8001/api/:path*",
+        destination: `${process.env.PAPERTRADE_API_ORIGIN || "http://127.0.0.1:8011"}/api/:path*`,
       },
     ];
   },

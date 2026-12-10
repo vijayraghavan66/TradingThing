@@ -47,6 +47,12 @@ try {
   check('trade history table present', await page.locator('th', { hasText: 'Reason' }).count() > 0)
   check('rejection explanations present', await page.getByText('Rejected opportunities:').count() > 0)
   check('learning progress panel', await page.getByTestId('learning-scalp-5s').count() === 1)
+  check('low-turnover books in learning panel', await page.getByTestId('learning-swing-momentum-1h').count() === 1)
+  check('pre-cost edge column', await page.getByText('Pre-cost edge (t, n)').count() === 1)
+  for (const svc of ['swing-nse', 'swing-kraken', 'swing-nse-sector-v1']) {
+    const row = page.getByTestId(`schedule-${svc}`)
+    check(`next evaluation shown for ${svc}`, (await row.count()) === 1 && /\d/.test(await row.locator('td').nth(1).innerText()))
+  }
 
   const toggle = page.getByTestId('pause-toggle')
   const before = (await toggle.innerText()).trim()

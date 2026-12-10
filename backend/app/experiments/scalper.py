@@ -33,6 +33,8 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import signal
+
 import httpx
 
 from app.experiments.fills import MAKER_FEE, TAKER_FEE, RestingOrder, apply_trade, taker_fill
@@ -56,7 +58,11 @@ class Spec:
 
 SPECS = [Spec('scalp-5s', 5, 'flow'), Spec('scalp-15s', 15, 'flow'), Spec('scalp-30s', 30, 'flow'),
          Spec('trade-1m', 60, 'flow'), Spec('trade-5m', 300, 'flow'),
-         Spec('intraday-momentum-5m', 300, 'momentum'), Spec('intraday-meanrev-5m', 300, 'meanrev')]
+         Spec('intraday-momentum-5m', 300, 'momentum'), Spec('intraday-meanrev-5m', 300, 'meanrev'),
+         # Lower-turnover additions (2026-12-10): same gate, costs, queue model and risk limits; longer
+         # horizons so a ~0.7 % round trip is small relative to the typical move.
+         Spec('swing-momentum-15m', 900, 'momentum'), Spec('swing-momentum-1h', 3600, 'momentum'),
+         Spec('swing-meanrev-1h', 3600, 'meanrev')]
 
 
 PROFILE = defaultdict(lambda: deque(maxlen=3000))   # stage -> seconds
@@ -65,6 +71,17 @@ PROFILE = defaultdict(lambda: deque(maxlen=3000))   # stage -> seconds
 def pct(xs, q):
     xs = sorted(xs)
     return round(xs[min(len(xs) - 1, int(len(xs) * q))] * 1000, 3) if xs else None
+
+
+def gross_stats(g):
+    """Pre-cost value of frozen predictions: mean sign(pred)*r, its t-stat, and the cost it would need to beat."""
+    n, s, ss = g
+    if n < 2:
+        return dict(n=n, mean=None, t=None)
+    mean = s / n
+    var = max(ss / n - mean * mean, 0.0) * n / (n - 1)
+    return dict(n=n, mean=mean, t=mean / math.sqrt(var / n) if var > 0 else None,
+                round_trip_cost=MAKER_FEE + TAKER_FEE)
 
 
 def bucket(x, cut):
@@ -80,11 +97,15 @@ class Features:
         self.spreads = defaultdict(lambda: deque(maxlen=900))
         self.depth = defaultdict(lambda: deque(maxlen=900))
         self.depth_sum = defaultdict(float)
+        self.minute_mids = defaultdict(lambda: deque(maxlen=1800))  # (ts, mid) ~30 h at 1/min
         self.cache = {}
 
     def on_book(self, b, now):
         bid, ask = b['bids'][0][0], b['asks'][0][0]
         self.mids[b['symbol']].append((now, (bid + ask) / 2))
+        mm = self.minute_mids[b['symbol']]
+        if not mm or now - mm[-1][0] >= 60:
+            mm.append((now, (bid + ask) / 2))
         self.spreads[b['symbol']].append((ask - bid) / ((bid + ask) / 2))
         d, s = self.depth[b['symbol']], b['symbol']
         if len(d) == d.maxlen:
@@ -98,9 +119,16 @@ class Features:
         self.flow[t['symbol']].append((t['received_ts'], s * t['qty'], t['qty']))
 
     def mid_at(self, sym, ts):
-        for t, m in reversed(self.mids[sym]):
+        mids = self.mids[sym]
+        if mids and mids[0][0] <= ts:
+            for t, m in reversed(mids):
+                if t <= ts:
+                    return m
+            return None
+        # Older than the 1 Hz window: last minute sample at or before ts (low-turnover horizons).
+        for t, m in reversed(self.minute_mids[sym]):
             if t <= ts:
-                return m
+                return m if ts - t <= 120 else None   # never bridge a missing interval
         return None
 
     def vector(self, sym, b, h, now):
@@ -123,6 +151,10 @@ class Features:
         mids = self.mids[sym]
         past = self.mid_at(sym, now - h)
         mom = (mids[-1][1] / past - 1) if past and mids else 0.0
+        if past is None and h >= 900:
+            # Low-turnover books: no momentum until a full horizon of history exists (no zero-fill).
+            # Existing <=5m books keep their original behaviour unchanged.
+            return dict(obi=obi, flow=0.0, mom=0.0, vol=None, liq=0.0, spread=None, trades=0.0)
         rets = [mids[i][1] / mids[i - 1][1] - 1 for i in range(max(1, len(mids) - 120), len(mids))]
         vol = math.sqrt(sum(r * r for r in rets) / len(rets)) if len(rets) > 10 else None
         depth_now = self.depth[sym][-1] if self.depth[sym] else 0
@@ -140,6 +172,7 @@ class Learner:
         self.stats = defaultdict(lambda: [0, 0.0, 0.0])  # n, sum, sumsq
         self.pending = deque()
         self.oos = dict(n=0, hits=0, signal_n=0, signal_sum=0.0)
+        self.gross = [0, 0.0, 0.0]   # n, sum, sumsq of sign(pred)*r (counted from 2026-12-10 deploy)
         self.next_obs = {}
 
     def key(self, spec, f):
@@ -173,6 +206,9 @@ class Learner:
             if pred is not None and r != 0:
                 self.oos['n'] += 1
                 self.oos['hits'] += (r > 0) == (pred > 0)
+                # Pre-cost predictive value: return captured by trading the frozen prediction's sign.
+                g = r if pred > 0 else -r
+                self.gross[0] += 1; self.gross[1] += g; self.gross[2] += g * g
                 if pred > cost:
                     self.oos['signal_n'] += 1; self.oos['signal_sum'] += r - cost
 
@@ -200,9 +236,10 @@ class Ledger:
         create table if not exists learner_v2(book text, state text, n integer, s real, ss real, primary key(book, state));
         create table if not exists learner_oos(book text primary key, n integer, hits integer, signal_n integer,
             signal_sum real, updated real);
+        create table if not exists learner_gross(book text primary key, n integer, s real, ss real, since real);
         ''')
 
-    def save_learner(self, name, stats, oos=None):
+    def save_learner(self, name, stats, oos=None, gross=None):
         with self.cx:
             self.cx.execute('begin')
             self.cx.executemany('insert or replace into learner_v2 values(?,?,?,?,?)',
@@ -210,14 +247,21 @@ class Ledger:
             if oos is not None:
                 self.cx.execute('insert or replace into learner_oos values(?,?,?,?,?,?)',
                                 (name, oos['n'], oos['hits'], oos['signal_n'], oos['signal_sum'], time.time()))
+            if gross is not None:
+                self.cx.execute('''insert into learner_gross values(?,?,?,?,?) on conflict(book) do update
+                                   set n=excluded.n, s=excluded.s, ss=excluded.ss''', (name, *gross, time.time()))
 
-    def load_learner(self, name, stats, oos=None):
+    def load_learner(self, name, stats, oos=None, gross=None):
         for state, n, s, ss in self.cx.execute('select state,n,s,ss from learner_v2 where book=?', (name,)):
             stats[tuple(json.loads(state))] = [n, s, ss]
         if oos is not None:
             r = self.cx.execute('select n,hits,signal_n,signal_sum from learner_oos where book=?', (name,)).fetchone()
             if r:
                 oos.update(n=r[0], hits=r[1], signal_n=r[2], signal_sum=r[3])
+        if gross is not None:
+            r = self.cx.execute('select n,s,ss from learner_gross where book=?', (name,)).fetchone()
+            if r:
+                gross[:] = list(r)
 
     def ensure(self, name):
         if not self.cx.execute('select 1 from books where name=?', (name,)).fetchone():
@@ -244,7 +288,7 @@ class Book:
         self.events = deque(maxlen=60)
         self.last_obs = 0.0
         ledger.ensure(spec.name)
-        ledger.load_learner(spec.name, self.learner.stats, self.learner.oos)
+        ledger.load_learner(spec.name, self.learner.stats, self.learner.oos, self.learner.gross)
 
     def cost(self, spread):
         return MAKER_FEE + TAKER_FEE + (spread or 0) + BUFFER
@@ -469,6 +513,7 @@ class Book:
                     signal_trades=oos['signal_n'],
                     signal_net_mean=oos['signal_sum'] / oos['signal_n'] if oos['signal_n'] else None,
                     pending_labels=len(self.learner.pending),
+                    gross=gross_stats(self.learner.gross),
                     best_current=best, entry_eligible=eligible,
                     rejections=[dict(reason=r, n=n) for r, n in rej])
 
@@ -500,12 +545,29 @@ def run(state: Path, hub: str):
     loop_ms = deque(maxlen=600)
     last_save = time.time()
     paused: set = set()
+    use_tick = True
+
+    stopping = []
+    # Controlled restart: flag only (never write mid-transaction); the loop persists learning and exits.
+    signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
     while True:
+        if stopping:
+            for bk in books:
+                ledger.save_learner(bk.spec.name, bk.learner.stats, bk.learner.oos, bk.learner.gross)
+            raise SystemExit(0)
         t0 = time.time()
         feats.cache.clear()
         try:
-            snap = client.get('/books', params=dict(levels=10)).json()
-            tr = client.get('/trades', params=dict(after=cursor)).json()
+            snap = tr = None
+            if use_tick:
+                r = client.get('/tick', params=dict(levels=10, after=cursor))
+                if r.status_code == 404:
+                    use_tick = False      # older hub: fall back to two requests
+                else:
+                    snap = tr = r.raise_for_status().json()
+            if snap is None:
+                snap = client.get('/books', params=dict(levels=10)).json()
+                tr = client.get('/trades', params=dict(after=cursor)).json()
             PROFILE['fetch'].append(time.time() - t0)
             ti = time.perf_counter()
             if tr['seq'] < cursor:          # hub restarted: sequence reset, history lost
@@ -555,7 +617,7 @@ def run(state: Path, hub: str):
             if time.time() - last_save >= 30:
                 last_save = time.time()
                 for bk in books:
-                    ledger.save_learner(bk.spec.name, bk.learner.stats, bk.learner.oos)
+                    ledger.save_learner(bk.spec.name, bk.learner.stats, bk.learner.oos, bk.learner.gross)
             lm = sorted(loop_ms)
             st = dict(paper_only=True, money_unit='USD micro', market='kraken', updated_at=time.time(),
                       error=error, fresh_quotes=len(usable), paused=sorted(paused),

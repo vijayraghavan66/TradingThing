@@ -73,7 +73,7 @@ function inspect([lane, path, kind, market]: typeof lanes[number], legacyMarks: 
 export async function GET() {
   async function marks(path: string) {
     try {
-      const response = await fetch(`http://127.0.0.1:8001/api/intel/${path}`, { cache: 'no-store', signal: AbortSignal.timeout(1500) })
+      const response = await fetch(`${process.env.PAPERTRADE_API_ORIGIN || "http://127.0.0.1:8011"}/api/intel/${path}`, { cache: 'no-store', signal: AbortSignal.timeout(1500) })
       return response.ok ? await response.json() : null
     } catch { return null }
   }

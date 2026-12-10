@@ -42,7 +42,7 @@ logger = get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Starting %s on 127.0.0.1:8001", settings.APP_NAME)
+    logger.info("Starting %s on 127.0.0.1:8011", settings.APP_NAME)
     await init_db()
     # Scheduler always runs — tracks market state, heartbeats, auto-backups.
     # Trading only executes when autonomous_enabled is True AND all gates pass.

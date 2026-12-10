@@ -79,6 +79,16 @@ class Hub:
                  age_s=None if book.received_ts is None else round(now - book.received_ts, 3))
         return v
 
+    def trades_after(self, after, limit=5000):
+        """O(limit) slice: seqs in the ring are contiguous, so the start index is arithmetic.
+        (The previous full 50k-ring scan per request was the main source of fetch spikes.)"""
+        ring = self.trades
+        oldest = ring[0]['seq'] if ring else self.seq + 1
+        start = max(0, after + 1 - oldest)
+        out = [ring[i] for i in range(start, min(len(ring), start + limit))]
+        # gap=True: the consumer's cursor fell out of the ring; trade history incomplete.
+        return dict(seq=self.seq, gap=after > 0 and after + 1 < oldest, trades=out)
+
     def health(self):
         now = time.time()
         lags = sorted(self.lag)
@@ -177,27 +187,32 @@ def build_app(hub: Hub, state: Path | None):
         asyncio.create_task(hub.run())
         asyncio.create_task(publish_status())
 
+    # Handlers are `async def` so they run on the event loop between WS messages: no threadpool
+    # hop, no GIL contention with the feed task, and every response is an atomic snapshot.
     @app.get('/health')
-    def health():
+    async def health():
         return hub.health()
 
     @app.get('/book')
-    def book(symbol: str, levels: int = Query(10, ge=1, le=25)):
+    async def book(symbol: str, levels: int = Query(10, ge=1, le=25)):
         try:
             return hub.snapshot(symbol, levels)
         except KeyError:
             raise HTTPException(404, 'unknown symbol')
 
     @app.get('/books')
-    def books(levels: int = Query(10, ge=1, le=25)):
+    async def books(levels: int = Query(10, ge=1, le=25)):
         return dict(connected=hub.connected, at=time.time(), books=[hub.snapshot(s, levels) for s in hub.symbols])
 
     @app.get('/trades')
-    def trades(after: int = 0, limit: int = Query(5000, ge=1, le=20000)):
-        oldest = hub.trades[0]['seq'] if hub.trades else hub.seq + 1
-        out = [t for t in hub.trades if t['seq'] > after][:limit]
-        # gap=True: the consumer's cursor fell out of the ring; trade history incomplete.
-        return dict(seq=hub.seq, gap=after > 0 and after + 1 < oldest, trades=out)
+    async def trades(after: int = 0, limit: int = Query(5000, ge=1, le=20000)):
+        return hub.trades_after(after, limit)
+
+    @app.get('/tick')
+    async def tick(after: int = 0, levels: int = Query(10, ge=1, le=25), limit: int = Query(5000, ge=1, le=20000)):
+        """Books + trades in one consistent response (halves consumer round trips)."""
+        return dict(connected=hub.connected, at=time.time(), books=[hub.snapshot(s, levels) for s in hub.symbols],
+                    **hub.trades_after(after, limit))
 
     return app
 
