@@ -294,7 +294,7 @@ def maybe_plan(book, client, roster, now, feed=None):
     return len(ranked)
 
 
-def run(book, home, roster):
+def run(book, home, roster, *, planner=maybe_plan):
     def tick(quotes, *, feed=None, planning=True, status_error=None):
         nonlocal retry, checked
         now = time.time()
@@ -302,7 +302,7 @@ def run(book, home, roster):
         if planning and now >= retry:
             retry = now + 60
             try:
-                if (n := maybe_plan(book,client,roster,now,feed)) is not None:
+                if (n := planner(book,client,roster,now,feed)) is not None:
                     checked = n
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
                 error = type(exc).__name__ if not isinstance(exc,ValueError) else 'signal_context_unavailable'

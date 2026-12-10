@@ -1,0 +1,32 @@
+# NSE swing validation and sector-relative paper experiment
+
+## Independent historical outcomes
+
+The earlier 5/21/63-session momentum rule was tested unchanged on outcome dates **before** the original research archive (which started April 2, 2026). Upstox V3 supplied 32,630 completed daily OHLCV rows across 65 ordinary NSE equities and 502 common dates, December 2, 2024–December 9, 2026. This includes the original roster of 20 and 45 additional equities. The three roster comparisons share calendar dates and are sensitivity checks, not three independent trials. The archive was collected in December 2026 using currently listed instruments; it is not a point-in-time constituent universe. Dates covered by the bundled exchange calendar were cross-checked; the older portion uses provider dates corroborated across all names, not a separately verified 2024–25 holiday calendar.
+
+The test uses ten chronological, non-overlapping 25-session blocks from March 4, 2025 to March 6, 2026 after a 65-session warmup. There is no fitted parameter search. Signals use completed bars, and orders are priced at the next regular open with whole shares and the existing conservative delivery charges. Each fold starts with ₹100,000, uses five equal sleeves and a retention band, and liquidates at the final open. Price-friction scenarios are 10/30/60 bp round trip in addition to explicit fees. Results chain the reset block returns; they are not continuous ledger returns. The continuous equal-weight passive reference includes one entry and one exit, not ten cycles of benchmark charges.
+
+| 65-equity rule | Central net | Stress net | Positive blocks (of 10) | Replay closes |
+|---|---:|---:|---:|---:|
+| Cash | 0.00% | 0.00% | 0 | 0 |
+| 5/21/63-session momentum | −7.96% | −12.18% | 4 | 87 |
+| Volume-confirmed trend continuation | −6.37% | −8.34% | 3 | 38 |
+| Volatility contraction breakout | −2.07% | −2.18% | 0 | 2 |
+| Sector-relative strength | +20.45% | +14.30% | 8 | 93 |
+| Momentum with breadth-based cash allocation | −10.91% | −13.26% | 2 | 49 |
+| Momentum with ATR/deterioration exits and reinvestment | −30.78% | −40.54% | 1 | 270 |
+| Continuous costed passive basket | +6.82% | — | — | — |
+
+Sector-relative average net P&L was ₹210.45 per replay close at central friction, based on actual simulated closes and fees. It was +6.71% on the original 20 and +7.20% on the added 45, versus +11.89% and +8.31% for their respective continuous passive baskets. The strong result on the combined cohort therefore does not reproduce as passive outperformance on either smaller cohort. This is exploratory evidence for a forward experiment, not an independently confirmed edge for the new sector rule. Sector groups are static peer buckets, not verified effective-dated industry classifications.
+
+The intraday-timing comparison uses a positive 09:15–09:45 price move and prices eligible entries at the 09:50 open (five minutes after the confirmation candle closes). The early archive has no five-minute coverage for this comparison: the five matched blocks reuse the original 20-equity research period. With the same candidates and benchmark window, opening fills returned +5.39% (16 closes) vs. −0.58% (9 closes) for confirmed entries. Separate independent intraday history is still required. The dynamic-exit variant reinvests available net proceeds but does not estimate causal avoidable costs per replacement; its realized increase in turnover was not beneficial.
+
+Official Upstox action responses covered 65/65 ISINs (97 dividends, two bonus events and one split). Affected securities are screened for 63 sessions beginning on the provider event date; this does not adjust historical marks or add dividends, and event effects may still influence peer metrics or already open positions. There is no verified point-in-time earnings dataset: NSE's official announcements and results pages were identified, but this host did not retrieve them in the probe. A valid study needs exchange dissemination timestamps with timezone, ISIN, revisions and a complete as-of history. An ex-date or a price shock is not an earnings-publication timestamp. No event-driven rule was enabled.
+
+## Deployment and independent forward acceptance
+
+The sector-relative experiment is the only new book, under launchd as `com.papertrading.swing-nse-sector-v1`. It uses a dedicated `swing-forward-nse-sector-v1` state directory, ₹100,000, five slots, a two-place retention band, and the existing ₹3,000 loss cutoff for new entries. Ranking uses own 21-session return relative to the stock's peer group, divided by 21-session volatility; stock and peer momentum must be positive. Its 65-equity roster is frozen independently of the original 20-equity worker. It shares the existing paper simulator: fresh delayed bid/ask, depth, spread and turnover checks, delivery charges, 15 bp adverse slippage each side, reinvestment only from its own cash, and one writer per ledger. Its passive book uses the same opening window; an incomplete passive purchase is distinguishable from a fully invested benchmark. Cash returns 0%. It has no broker order transport.
+
+December 10 read-only checks: the sector worker received 65 fresh quotes, had no plans or fills and passed SQLite integrity. With the latest completed inputs, a separate provider probe ranked 12 candidates, took about 57 seconds to fetch history and actions, and did not create an order or trading plan. The incumbent swing workers remained running, with 20 NSE and 12 Kraken fresh quotes and no fills. The original Kraken path found the next planning panel available due to its extra lag; the upcoming NSE panel needs the December 10 completed daily bars. The first scheduled evaluations are December 11 at 00:00 UTC (Kraken) and 09:15 IST (NSE, including the new sector book), with a 15-minute entry window. Tests verify persistent calendar anchor, rejected early quote, passive initialization independently of a strategy BUY, missed-window behavior, and restart recovery on disposable ledgers. Tomorrow's actual quotes, plans, fills and benchmark completeness are not yet observed.
+
+Run the research CLI `ml/nse_swing_validation.py` on a private archive created by `ml/nse_swing_archive.py`; add `--intraday` pointing at the prior local archive for the overlap-only timing diagnostic. Use `ml/swing_preflight.py` for read-only verification of the original two deployments. No datasets, credentials, logs or ledgers are published. Live broker mutation status remained disabled.
