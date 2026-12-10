@@ -11,6 +11,7 @@ import httpx
 
 from swing_forward import (IST, UTC, Quotes, WINDOW, collect, daily_history, get_analytics_token,
                            schedule, score_panel, sessions)
+from nse_sector_forward import rank as sector_rank
 
 
 def inspect(home, client, now):
@@ -35,11 +36,15 @@ def inspect(home, client, now):
     # tomorrow's full NSE panel cannot be verified before today's close.
     data = daily_history(client,market,at.date(),roster,feed,token)
     actions = collect(client,token,roster) if feed else None
-    ranked, origin = score_panel(market,data,at.date(),roster,actions)
+    def score(day):
+        if config['rule'] == 'sector_relative_v1':
+            return sector_rank(data,day,roster,actions)
+        return score_panel(market,data,day,roster,actions)
+    ranked, origin = score(at.date())
     upcoming_input_ready = False
     try:
         # Kraken's extra daily lag may allow the next plan from already completed data.
-        score_panel(market,data,next_day,roster,actions)
+        score(next_day)
         upcoming_input_ready = True
     except ValueError:
         pass
@@ -59,4 +64,5 @@ if __name__ == '__main__':
                 print(json.dumps(inspect(home,client,time.time())),flush=True)
             except (httpx.HTTPError, ValueError, KeyError, sqlite3.Error, StopIteration) as exc:
                 print(json.dumps(dict(worker=home.name,error=str(exc) if isinstance(exc,ValueError)
-                                      else type(exc).__name__)),flush=True)
+                                      else type(exc).__name__,
+                                      http_status=exc.response.status_code if isinstance(exc,httpx.HTTPStatusError) else None)),flush=True)

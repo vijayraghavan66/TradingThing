@@ -9,6 +9,7 @@ import Markets from "@/components/Markets"
 import AIIntelligence from "@/components/AIIntelligence"
 import TerminalPositions, { TerminalLedger } from "@/components/TerminalPositions"
 import ExperimentalPortfolios from "@/components/ExperimentalPortfolios"
+import PaperLedgerSummary from "@/components/PaperLedgerSummary"
 import Strategies from "@/components/Strategies"
 import Backtesting from "@/components/Backtesting"
 import Reports from "@/components/Reports"
@@ -114,7 +115,7 @@ export default function Dashboard() {
       {activeView === "ai" && <AIIntelligence />}
       {activeView === "positions" && <TerminalPositions market={market} />}
       {activeView === "trades" && <TerminalLedger market={market} />}
-      {activeView === "strategies" && <><Strategies /><ExperimentalPortfolios /></>}
+      {activeView === "strategies" && <><Strategies /><PaperLedgerSummary /><ExperimentalPortfolios /></>}
       {activeView === "backtesting" && <Backtesting />}
       {activeView === "reports" && <Reports />}
       {activeView === "health" && <TerminalStatus />}

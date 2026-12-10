@@ -49,7 +49,7 @@ def instruments(rows):
     return result
 
 
-def quotes(payload, keys, now):
+def quotes(payload, keys, now, *, clock_skew=0):
     inverse = {key:symbol for symbol,key in keys.items()}
     result = {}
     for q in payload.values():
@@ -59,8 +59,13 @@ def quotes(payload, keys, now):
         try:
             stamp = exchange_epoch(q['timestamp'])
             trade = exchange_epoch(q['last_trade_time'])
-            if stamp is None or trade is None or not (0 <= now-stamp <= 15 and 0 <= now-trade <= 60):
+            if stamp is None or trade is None or not (-clock_skew <= now-stamp <= 15 and -clock_skew <= now-trade <= 60):
                 continue
+            if clock_skew:
+                # Backdate conservatively: skew must never advance delayed eligibility.
+                stamp = min(stamp - clock_skew, now)
+                if now-stamp > 15 or now-(trade-clock_skew) > 60:
+                    continue
             b, a = q['depth']['buy'][0], q['depth']['sell'][0]
             bid, ask = float(b['price']), float(a['price'])
             depth = min(bid*float(b['quantity']), ask*float(a['quantity']))
@@ -139,13 +144,13 @@ class Worker:
         self.master = data
         self.universe_at = now
 
-    def quote_batch(self, symbols, token):
+    def quote_batch(self, symbols, token, *, clock_skew=0):
         keys = {s:self.master[s] for s in symbols if s in self.master}
         if not keys:
             return {}
         self.metrics['bulk_calls'] += 1
         data = self.request('/v3/market-quote/quotes',token,{'instrument_key':','.join(keys.values())})
-        return quotes(data,keys,time.time())
+        return quotes(data,keys,time.time(),clock_skew=clock_skew)
 
     def cycle(self, now, token):
         self.refresh(now)

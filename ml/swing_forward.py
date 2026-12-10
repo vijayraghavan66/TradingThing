@@ -294,18 +294,29 @@ def maybe_plan(book, client, roster, now, feed=None):
     return len(ranked)
 
 
+def provider_cooldown(exc):
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 429:
+        return 0
+    wait = exc.response.headers.get('Retry-After', '')
+    return max(60, int(wait)) if wait.isascii() and wait.isdecimal() else 60
+
+
 def run(book, home, roster, *, planner=maybe_plan):
     def tick(quotes, *, feed=None, planning=True, status_error=None):
-        nonlocal retry, checked
+        nonlocal retry, checked, quota_until
         now = time.time()
         error = status_error
-        if planning and now >= retry:
+        if planning and now >= max(retry, quota_until):
             retry = now + 60
             try:
                 if (n := planner(book,client,roster,now,feed)) is not None:
                     checked = n
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
-                error = type(exc).__name__ if not isinstance(exc,ValueError) else 'signal_context_unavailable'
+                wait = provider_cooldown(exc)
+                if wait:
+                    quota_until = time.time() + wait
+                error = ('provider_rate_limited' if wait else
+                         'signal_context_unavailable' if isinstance(exc, ValueError) else type(exc).__name__)
         now = time.time()
         fresh = {s:q for s,q in quotes.items() if book.usable(q,now)}
         book.step(fresh,now)
@@ -316,23 +327,29 @@ def run(book, home, roster, *, planner=maybe_plan):
                                        books=book.report(fresh,now),paper_only=True),allow_nan=False))
         tmp.replace(home/'status.json')
 
-    retry, checked = 0, None
+    retry, quota_until, checked = 0, 0, None
     with httpx.Client(timeout=8,trust_env=False,follow_redirects=False) as client:
         if book.market == 'nse':
             feed = Quotes(client)
             while True:
                 now = time.time()
                 quotes, error = {}, None
-                if book.venue.session_open(now):
+                opened = book.venue.session_open(now)
+                if opened and now < quota_until:
+                    error = 'provider_rate_limited'
+                if opened and now >= quota_until:
                     try:
                         token = get_analytics_token()
                         if not token:
                             raise ValueError('analytics_token_unavailable')
                         feed.refresh(now)
-                        quotes = feed.quote_batch(roster,token)
+                        quotes = feed.quote_batch(roster,token,clock_skew=.25)
                     except (httpx.HTTPError, ValueError, KeyError) as exc:
-                        error = type(exc).__name__
-                tick(quotes,feed=feed,planning=book.venue.session_open(now),status_error=error)
+                        wait = provider_cooldown(exc)
+                        if wait:
+                            quota_until = time.time() + wait
+                        error = 'provider_rate_limited' if wait else type(exc).__name__
+                tick(quotes,feed=feed,planning=opened,status_error=error)
                 time.sleep(8 if book.venue.session_open(now) else 30)
         inverse = {ROUTES[s]:s for s in roster}
         while True:

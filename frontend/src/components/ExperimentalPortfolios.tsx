@@ -19,7 +19,7 @@ export default function ExperimentalPortfolios() {
       if (!r.ok) throw new Error(`HTTP ${r.status}`)
       return r.json()
     }
-    const load = () => { if (!document.hidden) void read('shadow').then(setRows).catch(e => {if (!ctl.signal.aborted) setError(String(e))}) }
+    const load = () => { if (!document.hidden) void read('shadow').then(rows => {setRows(rows); setError('')}).catch(e => {if (!ctl.signal.aborted) setError(String(e))}) }
     load()
     void read('models').then(data => setModels(data.models)).catch(e => {if (!ctl.signal.aborted) setError(String(e))})
     const timer = setInterval(load, 5000)
