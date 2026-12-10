@@ -31,7 +31,10 @@ class Bar:
 class Features:
     """Bounded per-symbol state; do not repeat rolling calculations on quote updates."""
 
-    def __init__(self):
+    def __init__(self, *, minimum=25, session=None):
+        if not 13 <= minimum <= 25:
+            raise ValueError('Feature window must support 12-bar returns')
+        self.minimum, self.session = minimum, session
         self.bars = deque(maxlen=25)
         self.value = None
         self.ready_at = 0
@@ -43,20 +46,21 @@ class Features:
             return False
         if self.bars and bar.ts <= self.bars[-1].ts:
             return False
-        if self.bars and bar.ts != self.bars[-1].ts + STEP:
+        if self.bars and (bar.ts != self.bars[-1].ts + STEP or
+                          self.session and self.session(bar.ts) != self.session(self.bars[-1].ts)):
             self.bars.clear()
         self.bars.append(bar)
         self.value = None
         self.ready_at = seen
-        if len(self.bars) == self.bars.maxlen:
+        if len(self.bars) >= self.minimum:
             bars = list(self.bars)
             ret = [b.c / a.c - 1 for a, b in zip(bars, bars[1:])]
-            rms = [math.sqrt(sum(x*x for x in ret[-n:])/n) for n in (6, 24)]
+            rms = [math.sqrt(sum(x*x for x in ret[-n:])/n) for n in (6, len(ret))]
             self.value = {**{f'ret{n}': bar.c/bars[-1-n].c-1 for n in (1, 3, 6, 12)},
                           'vol_short': rms[0], 'vol_long': rms[1],
                           'vol_ratio': rms[0]/max(rms[1], 1e-8),
                           'bar_range': (bar.h-bar.l)/bar.c,
-                          'relative_volume': math.log1p(bar.v)-sum(math.log1p(b.v) for b in bars[:-1])/24}
+                          'relative_volume': math.log1p(bar.v)-sum(math.log1p(b.v) for b in bars[:-1])/len(ret)}
         return True
 
 
@@ -87,7 +91,7 @@ def features_at(state, peers, quote, now):
 
 
 class Journal:
-    def __init__(self, path, market):
+    def __init__(self, path, market, protocol='decision-time-v1'):
         self.path, self.market = path, market
         with closing(self.connect()) as db, db:
             db.execute('pragma journal_mode=wal')
@@ -106,8 +110,8 @@ class Journal:
                     unique(symbol,bar));
                 create index if not exists actionable on samples(state,decision) where state in ('entry','exit');
             ''')
-            db.execute('insert or ignore into identity values (?,?)', (market.name, 'decision-time-v1'))
-            if [tuple(r) for r in db.execute('select * from identity')] != [(market.name,'decision-time-v1')]:
+            db.execute('insert or ignore into identity values (?,?)', (market.name, protocol))
+            if [tuple(r) for r in db.execute('select * from identity')] != [(market.name,protocol)]:
                 raise ValueError('Decision-time journal identity mismatch')
 
     def connect(self):
@@ -122,7 +126,7 @@ class Journal:
                           (symbol,state.bars[-1].ts,state.ready_at,now,q.epoch,
                            json.dumps(x,allow_nan=False),json.dumps(incumbent,allow_nan=False),value,version)).rowcount
 
-    def advance(self, db, quotes, now):
+    def advance(self, db, quotes, now, *, metrics=None):
         market = self.market
         rows = db.execute("select * from samples where state in ('entry','exit') order by decision").fetchall()
         for row in rows:
@@ -146,6 +150,8 @@ class Journal:
                 usable = (qty > 0 and 0 < gross+fee <= market.lot and q.depth >= market.lot/UNIT
                           and q.ask <= q.bid*(1+market.max_spread) and q.turnover >= market.min_turnover
                           and market.entry_session(now, now+HORIZON))
+                if usable and metrics is not None:
+                    metrics['entry_delay_s'].append(now-row['decision'])
                 db.execute('''update samples set state=?,entry_at=?,entry_quote=?,entry_bid=?,entry_ask=?,
                               entry_depth=?,entry_turnover=?,quantity=?,buy_gross=?,buy_fee=? where id=?''',
                            ('exit' if usable else 'entry_unexecutable',now,q.epoch,q.bid,q.ask,q.depth,q.turnover,
@@ -156,6 +162,8 @@ class Journal:
                     continue
                 proceeds, _, fee = sale(qty,q.bid,market,buy_gross=row['buy_gross'],opened=row['entry_at'],now=now)
                 cost = row['buy_gross'] + row['buy_fee']
+                if metrics is not None:
+                    metrics['exit_delay_s'].append(now-due)
                 db.execute('''update samples set state='settled',exit_at=?,exit_quote=?,exit_bid=?,exit_ask=?,
                               exit_depth=?,proceeds=?,sell_fee=?,net=? where id=?''',
                            (now,q.epoch,q.bid,q.ask,q.depth,proceeds,fee,(proceeds-cost)/cost,row['id']))

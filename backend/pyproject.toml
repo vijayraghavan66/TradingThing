@@ -21,6 +21,7 @@ dependencies = [
     "ollama==0.4.6",
     "httpx==0.28.1",
     "websockets==14.1",
+    "upstox-python-sdk==2.31.0",
     "aiohttp==3.11.11",
     "python-jose[cryptography]==3.3.0",
     "passlib[bcrypt]==1.7.4",
