@@ -163,7 +163,16 @@ class Ledger:
             reason text, pnl integer, hold_s real, market_driven integer not null default 1);
         create table if not exists rejections(book text, reason text, n integer, primary key(book, reason));
         create table if not exists equity(book text, at integer, equity integer, primary key(book, at));
+        create table if not exists learner(book text, state text, n integer, s real, ss real, primary key(book, state));
         ''')
+
+    def save_learner(self, name, stats):
+        self.cx.executemany('insert or replace into learner values(?,?,?,?,?)',
+                            [(name, json.dumps(list(k)), *v) for k, v in stats.items()])
+
+    def load_learner(self, name, stats):
+        for state, n, s, ss in self.cx.execute('select state,n,s,ss from learner where book=?', (name,)):
+            stats[tuple(json.loads(state))] = [n, s, ss]
 
     def ensure(self, name):
         if not self.cx.execute('select 1 from books where name=?', (name,)).fetchone():
@@ -190,6 +199,7 @@ class Book:
         self.events = deque(maxlen=60)
         self.last_obs = 0.0
         ledger.ensure(spec.name)
+        ledger.load_learner(spec.name, self.learner.stats)
 
     def cost(self, spread):
         return MAKER_FEE + TAKER_FEE + (spread or 0) + BUFFER
@@ -444,6 +454,8 @@ def run(state: Path, hub: str):
             marks = {s: (b['bids'][0][0] + b['asks'][0][0]) / 2 for s, b in usable.items()}
             events = sorted((e for bk in books for e in bk.events), key=lambda e: e['at'])[-100:]
             rej = ledger.cx.execute('select book,reason,n from rejections order by n desc').fetchall()
+            for bk in books:
+                ledger.save_learner(bk.spec.name, bk.learner.stats)
             lm = sorted(loop_ms)
             st = dict(paper_only=True, money_unit='USD micro', market='kraken', updated_at=time.time(),
                       error=error, fresh_quotes=len(usable), paused=sorted(paused),
