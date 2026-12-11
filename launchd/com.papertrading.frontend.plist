@@ -8,7 +8,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/opt/homebrew/bin/node</string>
-		<string>/Users/vijay-25589/Projects/PaperTradingWebapp/frontend/node_modules/.bin/next</string>
+		<string>/path/to/PaperTradingWebapp/frontend/node_modules/.bin/next</string>
 		<string>start</string>
 		<string>--port</string>
 		<string>3000</string>
@@ -20,11 +20,11 @@
 	<key>KeepAlive</key>
 	<true/>
 	<key>WorkingDirectory</key>
-	<string>/Users/vijay-25589/Projects/PaperTradingWebapp/frontend</string>
+	<string>/path/to/PaperTradingWebapp/frontend</string>
 	<key>StandardOutPath</key>
-	<string>/Users/vijay-25589/Projects/PaperTradingWebapp/logs/frontend-launchd.log</string>
+	<string>/path/to/PaperTradingWebapp/logs/frontend-launchd.log</string>
 	<key>StandardErrorPath</key>
-	<string>/Users/vijay-25589/Projects/PaperTradingWebapp/logs/frontend-launchd-err.log</string>
+	<string>/path/to/PaperTradingWebapp/logs/frontend-launchd-err.log</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>NODE_ENV</key>

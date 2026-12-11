@@ -218,11 +218,21 @@ class UpstoxClient:
         always return results indexed by the caller's yfinance-style
         symbol (RELIANCE.NS, etc.).
         """
-        if not self._api_client:
-            if not await self.initialize():
-                return {}
+        result = {}
+        for offset in range(0, len(symbols), 50):
+            batch = symbols[offset:offset + 50]
+            result.update(await self.get_quotes_by_key(
+                {s: nse_symbol_to_instrument_key(s) for s in batch}, operational=True))
+        return result
 
-        keys = [nse_symbol_to_instrument_key(s) for s in symbols]
+    async def get_quotes_by_key(self, instruments: Dict[str, str], *, operational=False) -> Dict[str, Any]:
+        """Read-only quotes; operational batches stay small, research uses bulk quotes."""
+        # Upstox documents 500 keys per full quote. Keep research below that ceiling.
+        if not instruments or len(instruments) > (50 if operational else 250):
+            return {}
+        if not self._api_client and not await self.initialize():
+            return {}
+        symbols, keys = zip(*instruments.items())
         key_str = ",".join(keys)
 
         # Build a mapper from the API's colon-format keys back to our symbols.
@@ -249,10 +259,13 @@ class UpstoxClient:
                 result: Dict[str, Any] = {}
                 for api_key, q in quotes.items():
                     token = q.get('instrument_token')
-                    mapped = _api_key_to_symbol.get(token if token else api_key)
+                    mapped = _api_key_to_symbol.get(token) or _api_key_to_symbol.get(api_key)
                     if mapped is None:
                         continue
                     ohlc = q.get('ohlc') or {}
+                    depth = q.get('depth') or {}
+                    bid = (depth.get('buy') or [{}])[0]
+                    ask = (depth.get('sell') or [{}])[0]
                     exch_ts = q.get('last_trade_time') or q.get('timestamp')
                     result[mapped] = {
                         "last_price": q.get("last_price"),
@@ -263,19 +276,22 @@ class UpstoxClient:
                         ),
                         "exchange_timestamp": exch_ts,
                         "volume": q.get("volume"),
+                        "quote_timestamp": q.get("timestamp"),
+                        "bid": bid.get('price'), "ask": ask.get('price'),
+                        "bid_qty": bid.get('quantity'), "ask_qty": ask.get('quantity'),
                         "open": ohlc.get("open") if ohlc else None,
                         "high": ohlc.get("high") if ohlc else None,
                         "low": ohlc.get("low") if ohlc else None,
                         "close": ohlc.get("close") if ohlc else None,
                     }
-                if result:
+                if result and operational:
                     self._last_data_update = datetime.now(timezone.utc)
                 return result
             else:
                 logger.warning("V3 quote API error: %s", data.get("errors"))
         except Exception as e:
             status = getattr(e, 'status', None)
-            if status in (401, 403, '401', '403'):
+            if operational and status in (401, 403, '401', '403'):
                 self.auth_valid = False
             logger.warning('Upstox quote request failed (%s, HTTP %s)', type(e).__name__, status)
         return {}

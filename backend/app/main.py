@@ -42,7 +42,7 @@ logger = get_logger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    logger.info("Starting %s on 127.0.0.1:8001", settings.APP_NAME)
+    logger.info("Starting %s on 127.0.0.1:8011", settings.APP_NAME)
     await init_db()
     # Scheduler always runs — tracks market state, heartbeats, auto-backups.
     # Trading only executes when autonomous_enabled is True AND all gates pass.
@@ -103,6 +103,8 @@ from app.api.intel import router as intel_router
 app.include_router(intel_router, prefix="/api/intel", tags=["Intelligence"])
 app.include_router(performance.router, prefix='/api/performance', tags=['Performance'])
 app.include_router(terminal_status.router, prefix='/api/system', tags=['System'])
+from app.api import mission_control
+app.include_router(mission_control.router, prefix='/api/system', tags=['Mission Control'])
 
 
 @app.get("/")

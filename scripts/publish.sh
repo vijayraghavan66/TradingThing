@@ -15,10 +15,15 @@ CLONE_DIR="$HOME/Projects/TradingThing"
 
 DRY=false
 DIFF_ONLY=false
-case "${1:-}" in
-  --dry)  DRY=true ;;
-  --diff) DIFF_ONLY=true ;;
-esac
+BRANCH=main
+for arg in "$@"; do
+  case "$arg" in
+    --dry) DRY=true ;;
+    --diff) DIFF_ONLY=true ;;
+    --marketwide) BRANCH=feature/market-wide-paper-research ;;
+    *) echo "Unknown publish option: $arg" >&2; exit 2 ;;
+  esac
+done
 
 # --- guards ------------------------------------------------------------------
 if [ ! -d "$ROOT_DIR/backend/app" ]; then
@@ -34,19 +39,24 @@ trap 'rm -rf "$WORK"' EXIT
 EXPECTED=https://github.com/vijayraghavan66/TradingThing.git
 [ "$(git -C "$CLONE_DIR" remote get-url origin)" = "$EXPECTED" ] || exit 1
 [ -z "$(git -C "$CLONE_DIR" status --porcelain)" ] || { echo 'Publishing mirror is dirty' >&2; exit 1; }
-git clone -q --single-branch -b main "$EXPECTED" "$WORK/repo"
+git clone -q --single-branch -b "$BRANCH" "$EXPECTED" "$WORK/repo"
 cd "$WORK/repo"
 git rm -qr .
 
 # Export only tracked source paths that match narrow path/type policies.
 while IFS= read -r -d '' rel; do
   case "$rel" in
-    README.md|RECOVERY_CHECKLIST.md|.gitignore|start.sh|scripts/manage.sh|scripts/publish.sh|launchd/com.papertrading.*.plist|backend/.env.example|backend/README.md|backend/requirements.txt|backend/pyproject.toml|backend/start_server.py|backend/app/*.py|backend/tests/*.py|frontend/.env.local.example|frontend/README.md|frontend/package.json|frontend/package-lock.json|frontend/next-env.d.ts|frontend/tsconfig.json|frontend/*config.js|frontend/jest.setup.js|frontend/src/*.ts|frontend/src/*.tsx|frontend/src/*.css|ml/*.py|ml/.gitignore)
+    README.md|RECOVERY_CHECKLIST.md|.gitignore|start.sh|scripts/manage.sh|scripts/publish.sh|launchd/com.papertrading.*.plist|backend/.env.example|backend/README.md|backend/MARKETWIDE.md|backend/requirements.txt|backend/pyproject.toml|backend/start_server.py|backend/app/*.py|backend/tests/*.py|frontend/.env.local.example|frontend/README.md|frontend/package.json|frontend/package-lock.json|frontend/next-env.d.ts|frontend/tsconfig.json|frontend/*config.js|frontend/jest.setup.js|frontend/src/*.ts|frontend/src/*.tsx|frontend/src/*.css|ml/*.py|ml/.gitignore)
       src="$ROOT_DIR/$rel"
       [ -f "$src" ] || continue
       [ ! -L "$src" ] || { echo "Symlink rejected: $rel" >&2; exit 2; }
       mkdir -p "$(dirname "$rel")"
-      cp -p "$src" "$rel" ;;
+      case "$rel" in
+        launchd/*.plist|start.sh)
+          sed -E 's|/Users/[^/<>"[:space:]]+/Projects/PaperTradingWebapp|/path/to/PaperTradingWebapp|g' "$src" > "$rel"
+          [ ! -x "$src" ] || chmod +x "$rel" ;;
+        *) cp -p "$src" "$rel" ;;
+      esac ;;
   esac
 done < <(git -C "$ROOT_DIR" ls-files -z)
 for required in backend/app/main.py frontend/src/lib/api.ts frontend/src/lib/utils.ts frontend/src/lib/candles.ts; do
@@ -108,9 +118,11 @@ git commit -m "$COMMIT_MSG"
 
 # --- push --------------------------------------------------------------------
 echo "=== Pushing ==="
-git push origin HEAD:main
-git -C "$CLONE_DIR" pull --ff-only origin main
-[ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)" ]
+git push origin "HEAD:refs/heads/$BRANCH"
+if [ "$BRANCH" = main ]; then
+  git -C "$CLONE_DIR" pull --ff-only origin main
+fi
+[ "$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)" = "$(git rev-parse HEAD)" ]
 echo "=== Done ==="
 echo "Remote SHA: $(git rev-parse HEAD)"
 echo "URL:        https://github.com/vijayraghavan66/TradingThing"

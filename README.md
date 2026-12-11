@@ -6,6 +6,42 @@ The Overview presents observed portfolio valuations, not a substitute instrument
 
 The System Health workspace shows process samples, provider freshness, scheduler state and operational versus experimental engine state. Resource observations are bounded to the latest 60 samples. Individual RSS numbers are not additive on unified memory hardware.
 
+Mission Control retains `null` equity for unmarked books, including swing holdings outside a fresh-quote session; it never substitutes cash or zero for their equity. Malformed worker telemetry is reported as unhealthy without blocking other workers. Unavailable ledgers are listed in the response's `ledger_errors` and counted in Worker errors.
+
+The read-only NSE depth hub resumes connection epochs from its persisted session ledger after restarts, preserving earlier session records and preventing connection-ID collisions. A missing future exchange calendar is displayed explicitly rather than inventing the next swing date.
+
+### macOS autonomous-worker sleep protection
+
+Run `backend/.venv/bin/python scripts/install-runtime-guard.py` once on the worker host.
+The user LaunchAgent uses RunAtLoad/KeepAlive and owns `caffeinate -is` while autonomous
+worker services are loaded. It does not request display wakefulness or change global
+power settings. Idle system sleep is inhibited on battery; the system-sleep assertion
+applies on AC. Lid closure, explicit sleep, shutdown, logout and power loss remain
+limitations. After reboot, user agents require login (and FileVault unlock, if enabled).
+
+Mission Control exposes guard freshness, uptime, dated sleep/wake history, missed/late
+swing evaluations, expired entry windows, delayed/overdue exits and observed feed
+availability. The private journal lives under
+`~/Library/Application Support/PaperTrade/runtime/`. Gaps in monitoring are **unknown**,
+not inferred feed uptime or confirmed sleep. Power history enumeration is nonblocking.
+The observer never writes trading ledgers. A loaded worker with persistently stale
+telemetry receives a rate-limited SIGTERM and recovers via its existing KeepAlive
+service; unloaded services are not enabled automatically.
+
+On recovery, existing swing/model owners retain their entry-window, delayed-quote,
+depth and session checks. The microstructure owner durably journals resting orders
+and known partial fills, discards unobservable queue priority after a time/feed gap,
+and restarts transient features without resetting settled learning. Orders and
+settled learning commit in the same fully synchronous WAL transaction each tick.
+Overdue exits still require executable live quotes; recovery never forces a trade.
+No claim of a physical sleep/reboot test follows from simulated or process-restart tests.
+
+The read-only NSE depth study filters stale frames and internal gaps, purges training
+labels that overlap the holdout, and uses delayed, whole-share, depth-limited BBO taker
+proxies including fees. Its `hypothetical_candidates` are not actual trades or proof
+of executable returns. One-second snapshots and five-level aggregate sizes cannot
+identify queue position, cancellations, hidden liquidity or impact.
+
 Architecture: provider callbacks feed `app/data/market_stream.py` → shared latest marks and bounded subscribers → valuation, experimental runners, and SSE. Operational execution and isolated experiment execution own separate persistence paths. The frontend uses same-origin `/api` rewrites. See `RECOVERY_CHECKLIST.md` for test evidence and known gaps, including full fee verification and live NSE acceptance.
 
 ### Current Capabilities

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from collections import Counter
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select
@@ -76,6 +77,7 @@ class AutoTrader:
         self.scan_count = 0
         self.last_scan: Optional[datetime] = None
         self.trades_placed = 0
+        self.decisions = Counter()
         self.start_time: Optional[datetime] = None
 
     # ---- control -----------------------------------------------------------
@@ -179,6 +181,7 @@ class AutoTrader:
                     if ltp is not None:
                         prices[sym] = float(ltp)
                 if not prices:
+                    self.decisions['no_live_quotes'] += 1
                     logger.warning("No live quotes — skipping scan")
                     return
             else:
@@ -278,7 +281,11 @@ class AutoTrader:
             position_symbols = {row[0] for row in result3.all()}
             can_open = len(position_symbols) < MAX_POSITIONS
 
-            for sym, signals in all_signals.items():
+            self.decisions['held_without_signal'] += len(position_symbols - all_signals.keys())
+            self.decisions['unheld_without_signal'] += len(set(SCAN_SYMBOLS) - position_symbols - all_signals.keys())
+            # Evaluate signal-driven exits first so a legitimate exit releases a slot in this scan.
+            for sym in sorted(all_signals, key=lambda s: (s not in position_symbols, s)):
+                signals = all_signals[sym]
                 buy_votes = sum(1 for s in signals if s["signal"] == SignalType.BUY)
                 sell_votes = sum(1 for s in signals if s["signal"] == SignalType.SELL)
                 total = len(signals)
@@ -292,24 +299,31 @@ class AutoTrader:
                         # Refresh positions after sell
                         result4 = await db.execute(select(Position.symbol))
                         position_symbols = {row[0] for row in result4.all()}
-                elif can_open:
-                    if buy_votes > sell_votes and avg_conf >= MIN_CONFIDENCE:
-                        await self._execute_buy(db, portfolio, sym, prices[sym])  # type: ignore[arg-type]
-                        self.trades_placed += 1
-                        # Refresh positions after buy to enforce MAX_POSITIONS strictly
-                        result5 = await db.execute(select(Position.symbol))
-                        position_symbols = {row[0] for row in result5.all()}
                         can_open = len(position_symbols) < MAX_POSITIONS
+                    else:
+                        self.decisions['no_sell_consensus'] += 1
+                elif buy_votes <= sell_votes or avg_conf < MIN_CONFIDENCE:
+                    self.decisions['no_buy_consensus'] += 1
+                elif not can_open:
+                    self.decisions['max_positions'] += 1
+                else:
+                    if await self._execute_buy(db, portfolio, sym, prices[sym]):
+                        self.trades_placed += 1
+                    else:
+                        self.decisions['buy_not_filled'] += 1
+                    result5 = await db.execute(select(Position.symbol))
+                    position_symbols = {row[0] for row in result5.all()}
+                    can_open = len(position_symbols) < MAX_POSITIONS
 
             await db.commit()
 
     # ---- buy / sell (delegated to TransactionExecutor) ---------------------
 
-    async def _execute_buy(self, db, portfolio: Portfolio, symbol: str, price: float) -> None:
+    async def _execute_buy(self, db, portfolio: Portfolio, symbol: str, price: float) -> bool:
         max_value = portfolio.cash_balance * (POSITION_SIZE_PCT / 100)
         qty = int(max_value / price) if price > 0 else 0
         if qty <= 0:
-            return
+            return False
 
         logger.info("🤖 AUTO-BUY %d %s @ ₹%.2f", qty, symbol, price)
 
@@ -326,10 +340,11 @@ class AutoTrader:
             )
             if result.get("success"):
                 logger.info("✅ AUTO-BUY filled: %d %s", qty, symbol)
-            else:
-                logger.warning("❌ AUTO-BUY rejected: %s — %s", symbol, result.get("message"))
+                return True
+            logger.warning("❌ AUTO-BUY rejected: %s — %s", symbol, result.get("message"))
         except TransactionExecutionError as e:
             logger.warning("❌ AUTO-BUY rejected: %s — %s", symbol, e.message)
+        return False
 
     # ---- sell --------------------------------------------------------------
 
@@ -378,6 +393,7 @@ class AutoTrader:
             "last_scan": self.last_scan.isoformat() if self.last_scan else None,
             "start_time": self.start_time.isoformat() if self.start_time else None,
             "trades_placed": self.trades_placed,
+            "decision_counts": dict(self.decisions),
             "active_strategies": [s.name for s in self.strategies],
             "scan_interval_seconds": SCAN_INTERVAL,
             "watched_symbols": SCAN_SYMBOLS,

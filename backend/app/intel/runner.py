@@ -51,10 +51,16 @@ class ShadowRunner:
         self.marks[symbol] = (bid or price, epoch)
         self.events += 1
         for name, profile, strategy, enabled in self.book.configurations(self.market):
+            if name.startswith('marketwide-'):
+                continue  # Only the broad scanner owns these books.
             exits = self.book.check_exits(name, {symbol: bid or price}, profile, now, 60, {symbol: epoch})
             for exit_symbol, outcome in exits:
                 self.book.record_decision(name, dict(symbol=exit_symbol, created_at=now, action='SELL', strategy='risk', outcome=outcome))
             if not enabled or exits:
+                continue
+            # Archive the original challengers without abandoning their open positions.
+            # Versioned broad-market challengers have a separate runner and books.
+            if name in {f'shadow-{self.market}-{s}' for s in ('momentum', 'mean_reversion', 'breakout')} and profile == 'scalping':
                 continue
             # Close a sampled price bucket only when the next real bucket arrives.
             # No synthetic fills or forward-filled gaps across sessions.

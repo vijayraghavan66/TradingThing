@@ -13,7 +13,7 @@ import {
 } from "lucide-react"
 import { useTheme } from "next-themes"
 
-type View = "overview" | "markets" | "ai" | "positions" | "trades" | "strategies" | "backtesting" | "reports" | "health" | "monitoring" | "settings"
+type View = "mission" | "overview" | "markets" | "ai" | "positions" | "trades" | "strategies" | "backtesting" | "reports" | "health" | "monitoring" | "settings"
 
 interface EngineState {
   nseAuto: boolean; nseRunning: boolean; nseScanCount: number; nseTradesPlaced: number
@@ -46,6 +46,7 @@ export default function AppShell({
   useEffect(() => { setMounted(true) }, [])
 
   const navItems: { id: View; label: string; icon: React.ElementType }[] = [
+    { id: "mission", label: "Mission Control", icon: Radio },
     { id: "overview", label: "Overview", icon: LayoutDashboard },
     { id: "markets", label: "Markets", icon: TrendingUp },
     { id: "ai", label: "AI Intelligence", icon: Brain },

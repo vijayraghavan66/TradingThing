@@ -77,12 +77,25 @@ async def start_shadow():
     from app.data.market_stream import crypto_stream, nse_stream
     from app.engine.auto_trader import SCAN_SYMBOLS
     from app.main import ensure_nse_poller
+    from app.intel.marketwide import scanner
     for market, stream, symbols in (('crypto', crypto_stream, DISPLAY_SYMBOLS), ('nse', nse_stream, SCAN_SYMBOLS)):
         runner = ShadowRunner(book(), market, stream, symbols)
         _runners[market] = runner
         _tasks.append(asyncio.create_task(runner.run()))
     ensure_nse_poller(SCAN_SYMBOLS)
     _tasks.append(asyncio.create_task(_maintain_kraken(kraken_client, DISPLAY_SYMBOLS)))
+    _tasks.extend(scanner.start(book()))
+
+
+@router.get('/marketwide')
+async def marketwide_status():
+    from app.intel.marketwide import scanner
+    from app.engine.scheduler import scheduler
+    status = await asyncio.to_thread(scanner.status)
+    from app.engine.crypto_auto_trader import crypto_auto_trader
+    status['nse']['operational_decisions'] = dict(scheduler.trader.decisions)
+    status['crypto']['operational_decisions'] = dict(crypto_auto_trader.decisions)
+    return status
 
 
 async def stop_shadow():
@@ -101,6 +114,8 @@ class ShadowConfig(BaseModel):
 
 @router.put('/shadow/{name}/config')
 async def configure_shadow(name: str, config: ShadowConfig):
+    if name.startswith('marketwide-'):
+        raise HTTPException(409, 'Market-wide challengers use versioned configurations')
     try:
         await asyncio.to_thread(book().configure, name, config.profile, config.strategy, config.enabled)
     except KeyError:
@@ -109,19 +124,28 @@ async def configure_shadow(name: str, config: ShadowConfig):
 
 
 def snapshot():
+    from app.intel.marketwide import PROFILE, scanner
+
     b = book()
     rows = []
+    now = time.time()
+    broad_status = scanner.status()
     for market in ('nse', 'crypto'):
         runner = _runners.get(market)
+        broad_marks = scanner.fresh_marks(market, now)
+        legacy_marks = dict(runner.marks) if runner else {}
         for name, profile, strategy, enabled in b.configurations(market):
-            marks = dict(runner.marks) if runner else {}
+            broad = name.startswith('marketwide-')
+            marks = broad_marks if broad else legacy_marks
             prices = {s: v[0] for s, v in marks.items()}
-            now = time.time()
             with b.lock:
                 positions = b.open_positions(name)
-                rows.append(dict(b.summary(name, prices), profile=profile, strategy=strategy, enabled=bool(enabled),
-                                 accepted_events=runner.events if runner else 0,
-                                 stale_positions=[s for s in positions if s not in marks or now - marks[s][1] > 60],
-                                 decisions=b.decisions(name),
-                                 fills=b.fills(name)))
+                stale = [s for s in positions if s not in marks or not -2 <= now - marks[s][1] <= 60]
+                summary = b.summary(name, prices)
+                rows.append(dict(summary, profile=PROFILE if broad else profile,
+                                 strategy=name.rsplit('-', 1)[-1] if broad else strategy,
+                                 enabled=broad_status[market]['experimental_execution'] if broad else bool(enabled),
+                                 accepted_events=(broad_status[market]['totals'].get('accepted', 0) if broad else runner.events if runner else 0),
+                                 stale_positions=stale, valuation_status='estimated' if stale else 'observed',
+                                 decisions=b.decisions(name), fills=b.fills(name)))
     return rows

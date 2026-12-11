@@ -7,7 +7,7 @@
 	<string>com.papertrading.backend</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Users/vijay-25589/Projects/PaperTradingWebapp/backend/.venv/bin/python</string>
+		<string>/path/to/PaperTradingWebapp/backend/.venv/bin/python</string>
 		<string>-m</string>
 		<string>uvicorn</string>
 		<string>app.main:app</string>
@@ -25,11 +25,11 @@
 	<key>ThrottleInterval</key>
 	<integer>5</integer>
 	<key>WorkingDirectory</key>
-	<string>/Users/vijay-25589/Projects/PaperTradingWebapp/backend</string>
+	<string>/path/to/PaperTradingWebapp/backend</string>
 	<key>StandardOutPath</key>
-	<string>/Users/vijay-25589/Projects/PaperTradingWebapp/logs/backend-launchd.log</string>
+	<string>/path/to/PaperTradingWebapp/logs/backend-launchd.log</string>
 	<key>StandardErrorPath</key>
-	<string>/Users/vijay-25589/Projects/PaperTradingWebapp/logs/backend-launchd-err.log</string>
+	<string>/path/to/PaperTradingWebapp/logs/backend-launchd-err.log</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>NO_PROXY</key>
