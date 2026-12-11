@@ -215,7 +215,8 @@ def operational_benchmark():
         with closing(sqlite3.connect(f'file:{path}?mode=ro', uri=True, timeout=2)) as cx:
             p = cx.execute('select initial_capital,current_capital,cash_balance,unrealized_pnl,realized_pnl,'
                            'total_entry_costs,total_exit_costs from portfolios where id=1').fetchone()
-            n = cx.execute('select count(*) from trades where portfolio_id=1').fetchone()[0]
+            n, closes = cx.execute("select count(*),count(case when upper(side)='SELL' then 1 end) "
+                                   'from trades where portfolio_id=1').fetchone()
             v = cx.execute('select count(*) from positions where portfolio_id=1 and quantity>0').fetchone()[0]
             # Latest marked valuation (paise) is authoritative; portfolios.current_capital is only updated on fills.
             mark = cx.execute("select observed_at,equity,cash,realized,unrealized,initial from portfolio_valuations "
@@ -229,14 +230,103 @@ def operational_benchmark():
     if mark:
         marked_at, current, cash, real, unreal, initial = mark[0], *(x / 100 for x in mark[1:])
     return dict(name='Original operational (benchmark)', equity=current, cash=cash, realized=real,
-                unrealized=unreal, fees=ec + xc, positions=v, fills=n, closes=None, initial=initial,
+                unrealized=unreal, fees=ec + xc, positions=v, fills=n, closes=closes, initial=initial,
                 return_net=current / initial - 1 if initial else None, currency='INR', frozen=True, benchmark=True,
                 marked_at=marked_at)
+
+
+def operational_crypto():
+    name = 'Operational Kraken / USD'
+    try:
+        with closing(sqlite3.connect((BACKEND / 'paper_trading.db').resolve().as_uri() + '?mode=ro',
+                                     uri=True, timeout=2)) as cx:
+            cx.execute('begin')
+            p = cx.execute('select initial_capital,cash_balance,realized_pnl,total_entry_costs,'
+                           'total_exit_costs,total_trades from crypto_portfolios where id=1').fetchone()
+            if p is None:
+                raise ValueError('crypto portfolio 1 missing')
+            positions = cx.execute('select count(*) from crypto_positions where portfolio_id=1 and quantity>0').fetchone()[0]
+            fills, closes = cx.execute("select count(*),count(case when upper(side)='SELL' then 1 end) "
+                                       'from crypto_fills where portfolio_id=1').fetchone()
+        initial, cash, realized, entry_fees, exit_fees, legacy_count = p
+        # Without a fresh executable mark, an open holding cannot be valued from cached position prices.
+        equity = cash if not positions else None
+        return dict(name=name, initial=initial, cash=cash, equity=equity, realized=realized,
+                    unrealized=0 if not positions else None, fees=entry_fees + exit_fees,
+                    positions=positions, fills=fills, closes=closes, legacy_trade_count=legacy_count,
+                    return_net=equity/initial-1 if equity is not None and initial else None,
+                    currency='USD', frozen=False, valuation_kind='cash_only' if not positions else 'unmarked',
+                    note='Legacy trade counter is not reconstructed fill history; it is excluded from recorded fills/closes.')
+    except (sqlite3.Error, *TELEMETRY_ERRORS) as exc:
+        logger.exception('Operational crypto ledger unavailable')
+        return dict(name=name, error=str(exc))
 
 
 SWING_HOMES = {'swing-nse': ('swing-forward-nse', 'nse', 20), 'swing-kraken': ('swing-forward-kraken', 'kraken', 10),
                'swing-nse-sector-v1': ('swing-forward-nse-sector-v1', 'nse', 20)}
 SWING_WINDOW_S = 900
+
+
+def swing_comparisons(now):
+    """Compare actual controls on common recorded session-minutes, never forward-fill a missing mark."""
+    out = []
+    for service, (home, market, _) in SWING_HOMES.items():
+        if market != 'nse':
+            continue
+        item = dict(service=service, initial=100_000.0, currency='INR',
+                    valuation_kind='historical_net_liquidation_estimate',
+                    timing='Matched recorded IST session-minute; source timestamps are minute buckets, not exact simultaneous quotes.',
+                    cost_basis='Actual entry fees plus the frozen worker bid/slippage/delivery-exit-fee liquidation policy.',
+                    benchmark='Actual passive control, including cash and unfilled whole-share allocations; not a fully invested index.')
+        try:
+            path = SUPPORT / home / 'swing.sqlite3'
+            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as cx:
+                cx.row_factory = sqlite3.Row
+                cx.execute('begin')
+                item['started'] = cx.execute("select started from config where market='nse'").fetchone()[0]
+                due = dict(cx.execute("select book,min(due) from plans where book in ('strategy','passive') group by book"))
+                item['comparison_start'] = max(due.values()) if len(due) == 2 else None
+                params = (item['comparison_start'],)
+                matched = """from checkpoints s join checkpoints p on p.at=s.at and p.book='passive'
+                    where s.book='strategy' and s.equity is not null and p.equity is not null and s.at>=?"""
+                item['matched_minutes'] = cx.execute('select count(*) ' + matched, params).fetchone()[0]
+                rows = cx.execute("""select date(s.at,'unixepoch','+19800 seconds') as session,
+                    max(s.at) as at """ + matched + ' group by session order by at desc limit 90', params).fetchall()
+                history = []
+                for row in reversed(rows):
+                    pair = cx.execute("""select s.equity,p.equity """ + matched + ' and s.at=?', (*params, row['at'])).fetchone()
+                    strategy, passive = (marked_money(v, 1e6) for v in pair)
+                    history.append(dict(session=row['session'], at=row['at'], strategy_nlv=strategy, passive_nlv=passive,
+                                        strategy_return=strategy/item['initial']-1,
+                                        passive_return=passive/item['initial']-1,
+                                        excess_return=(strategy-passive)/item['initial']))
+                item['history'] = history
+                item['latest'] = history[-1] if history else None
+                item['mark_age_s'] = now-history[-1]['at'] if history else None
+                item['books'] = {}
+                for book in ('strategy', 'passive'):
+                    fills = cx.execute("""select count(*) as fills,count(case when side='SELL' then 1 end) as closes,
+                        coalesce(sum(fee),0) as fees,coalesce(sum(pnl),0) as realized,max(at) as last_fill
+                        from fills where book=?""", (book,)).fetchone()
+                    held = {r[0] for r in cx.execute('select symbol from position where book=?', (book,))}
+                    cash = cx.execute('select balance from cash where book=?', (book,)).fetchone()[0]
+                    pnl = fills['realized']/1e6
+                    unchanged = bool(history and (fills['last_fill'] is None or fills['last_fill'] < history[-1]['at']))
+                    nlv = history[-1][f'{book}_nlv'] if history else None
+                    item['books'][book] = dict(realized=pnl, fees_paid=fills['fees']/1e6,
+                        fills=fills['fills'], closes=fills['closes'], positions=len(held), cash=cash/1e6,
+                        ledger_as_of=now, unrealized_liquidation_pnl=nlv-item['initial']-pnl if unchanged else None)
+                    if book == 'passive':
+                        plan = cx.execute("select target from plans where book='passive' order by due limit 1").fetchone()
+                        target = set(json.loads(plan[0])) if plan else set()
+                        item['passive_coverage'] = dict(target_symbols=len(target), held_symbols=len(held),
+                                                       unfilled_symbols=sorted(target-held), cash=cash/1e6)
+                json.dumps(item, allow_nan=False)
+        except (sqlite3.Error, *TELEMETRY_ERRORS) as exc:
+            logger.exception('Swing comparison unavailable: %s', service)
+            item = dict(service=service, error=f'{type(exc).__name__}: {exc}')
+        out.append(item)
+    return out
 
 
 def next_swing_evaluations(now: float | None = None, horizon_days: int = 60):
@@ -409,6 +499,13 @@ def mission_control():
     workers = [worker_status(spec, pids, now) for spec in WORKERS + extra_registry()]
     books = [b for w in workers for b in w['books']]
     ledger_errors = []
+    crypto = operational_crypto()
+    if crypto.get('error'):
+        ledger_errors.append(f"Operational crypto: {crypto['error']}")
+    else:
+        books.append(crypto)
+    comparisons = swing_comparisons(now)
+    ledger_errors += [f"{c['service']} comparison: {c['error']}" for c in comparisons if c.get('error')]
     for spec in LEDGERS:
         rows, err = ledger_books(*spec, pids)
         books += rows
@@ -417,7 +514,8 @@ def mission_control():
     bench = operational_benchmark()
     if bench.get('error'):
         ledger_errors.append(f"Benchmark: {bench['error']}")
-    traded = [b for b in books if b.get('fills')]
+    portfolios = books + [bench]
+    traded = [b for b in portfolios if b.get('fills') or b.get('legacy_trade_count')]
     health = lambda h: sum(1 for w in workers if w['health'] == h)
     phase = lambda p: sum(1 for w in workers if w['phase'] == p)
     vm = psutil.virtual_memory()
@@ -431,14 +529,14 @@ def mission_control():
         managing=phase('managing'), idle=phase('idle'),
         pending_orders=sum(w.get('pending_orders', 0) for w in workers),
         training_jobs=sum(w.get('jobs', 0) for w in workers),
-        open_positions=sum(b['positions'] for b in books) + (bench.get('positions') or 0),
-        completed_trades=sum(b.get('closes') or 0 for b in books),
-        portfolios=len(books) + 1,
+        open_positions=sum(b.get('positions') or 0 for b in portfolios),
+        completed_trades=sum(b.get('closes') or 0 for b in portfolios),
+        portfolios=len(portfolios),
         profitable_portfolios=sum(1 for b in traded if (b.get('return_net') or 0) > 0),
         losing_portfolios=sum(1 for b in traded if (b.get('return_net') or 0) < 0),
-        untraded_portfolios=len(books) - len(traded),
+        untraded_portfolios=len(portfolios) - len(traded),
         worker_errors=sum(len(w['errors']) for w in workers) + len(ledger_errors),
-        unmarked_portfolios=sum(1 for b in books if b.get('equity') is None),
+        unmarked_portfolios=sum(1 for b in portfolios if b.get('equity') is None),
         workers_with_fresh_quotes=sum(1 for w in workers if w.get('fresh_quotes')),
     )
     try:
@@ -454,7 +552,7 @@ def mission_control():
     except (OSError, sqlite3.Error, *TELEMETRY_ERRORS) as exc:
         runtime = dict(error=f'runtime monitor unavailable: {type(exc).__name__}: {exc}')
     return dict(at=now, counts=counts, workers=workers, books=books, benchmark=bench, schedule=schedule,
-                ledger_errors=ledger_errors, runtime=runtime,
+                ledger_errors=ledger_errors, runtime=runtime, swing_comparisons=comparisons,
                 system=dict(cpu_pct=psutil.cpu_percent(interval=None), ram_pct=vm.percent,
                             ram_used_gib=round(vm.used / 2**30, 2), load=os.getloadavg()),
                 note='Virtual books are independent and are never aggregated into available capital.')

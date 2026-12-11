@@ -1,6 +1,6 @@
 // Browser acceptance for Mission Control against the RUNNING deployment (read-only except a
 // pause→resume round trip on one microstructure experiment, which is restored at the end).
-// Usage: node e2e/mission-control.acceptance.mjs [http://127.0.0.1:3000]
+// Usage: node e2e/mission-control.acceptance.mjs [http://127.0.0.1:3000] [--read-only]
 import { createRequire } from 'node:module'
 import { execSync } from 'node:child_process'
 const require = createRequire(import.meta.url)
@@ -8,6 +8,7 @@ let pw
 try { pw = require('playwright') } catch { pw = require(execSync('npm root -g').toString().trim() + '/playwright') }
 
 const base = process.argv[2] || 'http://127.0.0.1:3000'
+const readOnly = process.argv.includes('--read-only')
 const results = []
 const check = (name, ok, info = '') => { results.push({ name, ok, info }); console.log(`${ok ? 'PASS' : 'FAIL'} ${name} ${info}`) }
 
@@ -26,7 +27,7 @@ try {
   check('sleep guard live and display sleep allowed', !api.runtime.stale && api.runtime.assertion.active && api.runtime.assertion.display_sleep_allowed)
   check('persistent sleep/wake history visible', await page.getByTestId('sleep-history').count() === 1 && api.runtime.history.some(e => e.kind === 'system_sleep'))
   check('feed availability includes unknown time', await page.getByTestId('feed-availability').count() === 1 && api.runtime.feeds.every(f => f.unknown_s >= 0))
-  for (const [label, key] of [['Running', 'running_workers'], ['Healthy', 'healthy'], ['Portfolios', 'portfolios'], ['Open positions', 'open_positions'], ['Completed trades', 'completed_trades']]) {
+  for (const [label, key] of [['Running', 'running_workers'], ['Healthy', 'healthy'], ['Portfolios', 'portfolios'], ['Open positions', 'open_positions'], ['Recorded exits', 'completed_trades']]) {
     const shown = (await page.getByTestId(`count-${label}`).innerText()).split('\n').pop().trim()
     // counts can legitimately move between polls; require agreement with a fresh API read
     const again = (await (await page.request.get(`${base}/api/system/mission-control`)).json()).counts[key]
@@ -37,6 +38,14 @@ try {
   const options = await select.locator('option').allInnerTexts()
   check('every book selectable (books + benchmark)', options.length === api.books.length + 1, `${options.length} options`)
   check('benchmark present', options.some(o => o.includes('benchmark')))
+  check('operational crypto book present', options.some(o => o.includes('Operational Kraken / USD')))
+  await page.getByTestId('forward-comparisons').waitFor()
+  for (const comparison of api.swing_comparisons) {
+    const row = page.getByTestId(`comparison-${comparison.service}`)
+    check(`matched forward comparison ${comparison.service}`, await row.count() === 1 && !comparison.error && comparison.latest &&
+      await row.getByText('Historical NLV', { exact: true }).count() === 1 &&
+      await row.getByText('Realized P&L (ledger)', { exact: true }).count() === 1)
+  }
 
   for (const name of [api.books.find(b => b.name.startsWith('Swing'))?.name, api.books.find(b => b.name.startsWith('NSE intraday'))?.name].filter(Boolean)) {
     await select.selectOption(name)
@@ -61,6 +70,7 @@ try {
       (await row.count()) === 1 && (schedule.next ? /\d/.test(shown) : !!schedule.reason && shown === schedule.reason), shown)
   }
 
+  if (!readOnly) {
   const toggle = page.getByTestId('pause-toggle')
   const before = (await toggle.innerText()).trim()
   await toggle.click()
@@ -73,6 +83,7 @@ try {
 
   const frozen = await page.request.post(`${base}/api/system/mission-control/pause`, { data: { book: 'strategy', paused: true } })
   check('frozen books cannot be paused', frozen.status() === 400)
+  }
   check('no page errors', errors.length === 0, errors.join('; '))
 } catch (e) {
   check('acceptance run', false, String(e))

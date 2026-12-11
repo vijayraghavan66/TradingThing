@@ -8,6 +8,34 @@ The System Health workspace shows process samples, provider freshness, scheduler
 
 Mission Control retains `null` equity for unmarked books, including swing holdings outside a fresh-quote session; it never substitutes cash or zero for their equity. Malformed worker telemetry is reported as unhealthy without blocking other workers. Unavailable ledgers are listed in the response's `ledger_errors` and counted in Worker errors.
 
+NSE forward comparisons read the existing strategy/passive checkpoints at common
+recorded IST minutes, beginning with both books' first scheduled evaluation. They
+exclude initialization-only cash history and never carry missing marks forward.
+Historical net liquidation includes the frozen workers' exit-cost estimates; it
+is not realized profit or a live after-hours quote. Paid fees and realized P&L are
+shown separately. Passive controls include their actual cash and unfilled
+whole-share allocations, not an assumed fully invested index. Summary recorded
+exits include the original benchmark; the operational USD book's legacy counter
+is disclosed separately from its reconstructable fill history.
+
+The optional, execution-independent medium-duration diagnostic is run with
+`backend/.venv/bin/python ml/medium_duration.py --archive /path/to/completed-kraken-bars.json`.
+Input JSON supplies `source`, `as_of` (UTC epoch seconds), and `intervals` mapping
+`"30"`/`"240"` to symbols and completed raw Kraken OHLC rows. It rejects invalid,
+duplicate or incomplete bars, excludes gap-spanning labels, and reports fixed
+30-minute to 72-hour hypotheses with delayed entries, fees, friction and purged
+chronological diagnostics. These are retrospective opportunity labels, not actual
+trades, executable returns or automatic strategy enablement.
+See the [December 11 forward-performance review](reports/forward-performance-2026-12-11.md).
+
+The [weekend validation and Monday preparation review](reports/weekend-validation-2026-12-11.md)
+separates first-session attribution from independent historical accounting.
+The published source checkpoint includes an isolated `frozen-swing/` dependency
+bundle for the separately deployed swing checkout; it must not replace the
+operational backend or enable another worker. Its README documents research-only
+replay and source provenance. The existing 20-session rules remain frozen;
+40-session cases are sensitivity research only.
+
 The read-only NSE depth hub resumes connection epochs from its persisted session ledger after restarts, preserving earlier session records and preventing connection-ID collisions. A missing future exchange calendar is displayed explicitly rather than inventing the next swing date.
 
 ### macOS autonomous-worker sleep protection

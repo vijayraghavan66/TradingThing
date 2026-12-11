@@ -85,7 +85,7 @@ export default function MissionControl() {
         <Stat label="Pending paper orders" value={c.pending_orders} />
         <Stat label="Training jobs" value={c.training_jobs} />
         <Stat label="Open positions" value={c.open_positions} />
-        <Stat label="Completed trades" value={c.completed_trades} />
+        <Stat label="Recorded exits" value={c.completed_trades} />
         <Stat label="Worker errors" value={c.worker_errors} warn={c.worker_errors > 0} />
         <Stat label="Portfolios" value={c.portfolios} />
         <Stat label="Profitable" value={c.profitable_portfolios} />
@@ -130,6 +130,31 @@ export default function MissionControl() {
           </>
         )}
       </Card>
+      <Card className="space-y-3 p-4" data-testid="forward-comparisons">
+        <h2 className="font-medium">NSE forward performance vs actual passive controls</h2>
+        <p className="text-xs text-muted-foreground">Historical net-liquidation estimates, not realized profits. Matched recorded session-minutes include paid entry costs and estimated exit costs. Minute buckets are not exact simultaneous quotes. No missing marks are carried forward; one session is not evidence of durable outperformance.</p>
+        {(data.swing_comparisons || []).map((s: Row) => <div key={s.service} className="space-y-2 border-t pt-2" data-testid={`comparison-${s.service}`}>
+          <h3 className="text-sm font-medium">{s.service}</h3>
+          {s.error ? <p className="text-xs text-red-500">{s.error}</p> : <>
+            <p className="text-xs">{s.latest ? `Last common mark: ${new Date(s.latest.at * 1000).toLocaleString()} · ${s.matched_minutes} matched minutes` : "No common recorded mark available"}</p>
+            <table className="w-full text-xs"><thead><tr className="text-left"><th>Book</th><th>Historical NLV</th><th>NLV return</th><th>Realized P&amp;L (ledger)</th><th>Unrealized liquidation P&amp;L</th><th>Fees paid</th><th>Recorded fills / exits</th></tr></thead>
+              <tbody>{["strategy", "passive"].map(k => <tr key={k}>
+                <td>{k}</td><td>{money(s.latest?.[`${k}_nlv`], "INR")}</td><td>{pct(s.latest?.[`${k}_return`])}</td>
+                <td>{money(s.books[k].realized, "INR")}</td><td>{money(s.books[k].unrealized_liquidation_pnl, "INR")}</td>
+                <td>{money(s.books[k].fees_paid, "INR")}</td><td>{s.books[k].fills} / {s.books[k].closes}</td>
+              </tr>)}</tbody>
+            </table>
+            <p className="text-xs">Estimated excess return: {s.latest ? `${(s.latest.excess_return * 100).toFixed(3)} percentage points` : "unavailable"} · Passive coverage: {s.passive_coverage.held_symbols}/{s.passive_coverage.target_symbols} symbols; cash {money(s.passive_coverage.cash, "INR")}.</p>
+            <p className="text-xs text-muted-foreground">{s.benchmark} Realized P&amp;L/fees reflect the current ledger; the unrealized component is unavailable if fills occurred since the historical mark bucket.</p>
+            <details className="text-xs"><summary>Matched daily observations and unfilled passive allocations</summary>
+              <p>{s.passive_coverage.unfilled_symbols.join(", ") || "No unfilled allocations"}</p>
+              <table className="w-full"><thead><tr className="text-left"><th>Session</th><th>Strategy NLV</th><th>Passive NLV</th><th>Excess (pp)</th></tr></thead>
+                <tbody>{s.history.map((h: Row) => <tr key={h.session}><td>{h.session}</td><td>{money(h.strategy_nlv, "INR")}</td><td>{money(h.passive_nlv, "INR")}</td><td>{(h.excess_return * 100).toFixed(3)}</td></tr>)}</tbody>
+              </table>
+            </details>
+          </>}
+        </div>)}
+      </Card>
       {data.schedule && !data.schedule.error && (
         <Card className="p-4" data-testid="swing-schedule">
           <h2 className="mb-2 font-medium">Next scheduled frozen swing evaluations</h2>
@@ -159,6 +184,7 @@ export default function MissionControl() {
             </button>
           )}
         </div>
+        {book.note && <p className="mt-2 text-xs text-muted-foreground">{book.note} Legacy counter: {book.legacy_trade_count}; recorded fills: {book.fills}.</p>}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8 text-sm">
           <div>Equity<div className="font-semibold">{money(book.equity, book.currency)}</div></div>
           <div>Initial<div className="font-semibold">{money(book.initial, book.currency)}</div></div>

@@ -1,0 +1,42 @@
+# Web framework
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+
+# Database
+sqlalchemy==2.0.36
+aiosqlite==0.20.0
+alembic==1.14.0
+
+# Data & Analysis
+numpy==2.2.1
+pandas==2.2.3
+yfinance==0.2.51
+ta==0.11.0
+
+# AI/LLM Integration
+ollama==0.4.6
+httpx==0.28.1
+
+# Broker Integration
+websockets==14.1
+upstox-python-sdk==2.31.0
+aiohttp==3.11.11
+
+# Security
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+python-dotenv==1.0.1
+
+# Testing
+pytest==8.3.4
+pytest-asyncio==0.25.0
+pytest-cov==6.0.0
+httpx==0.28.1
+
+# Utilities
+pydantic==2.10.4
+pydantic-settings==2.7.0
+keyring==25.5.0; sys_platform == 'darwin'
+macos-keychain==0.1.0
+psutil==7.2.2
