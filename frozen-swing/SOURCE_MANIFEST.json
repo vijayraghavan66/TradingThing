@@ -76,11 +76,16 @@
     "ml/test_weekend_validation.py": "bc2289f51fa2907001ecd0a62d80b3d1e43f81872bd89f6a0df26e81a19a9a6a",
     "ml/weekend_validation.py": "b7b18c43d197b6eeab37c7948786d672dc2134c7f593a0e5b567aa066301e635",
     "ml/swing_preflight.py": "86e2ef07e22da84d59d161ae5c241183787b17953c7e52dcc03bf7e6f25fc589",
-    "ml/nse_swing_archive.py": "7a71d6c66ba3f167f36f7e17a4f7f56f82c0479740e474d96c0aff5bfc296a0b"
+    "ml/nse_swing_archive.py": "7a71d6c66ba3f167f36f7e17a4f7f56f82c0479740e474d96c0aff5bfc296a0b",
+    "ml/nse_short_hold.py": "4d4a0bb86e308006c04782b02db4aeae00e5533d19ee3ee81166fd6e118a2817",
+    "ml/test_nse_short_hold.py": "338da4a07fd917c4e7a21c210e75dc765d66d1f7573f3eea2d4340361b16222c"
   },
   "research_only_additions": [
     "ml/test_weekend_validation.py",
-    "ml/weekend_validation.py"
+    "ml/weekend_validation.py",
+    "ml/nse_short_hold.py",
+    "ml/test_nse_short_hold.py"
   ],
-  "note": "Source hashes precede replacement of personal project paths with generic /path/to/ paths."
+  "note": "Source hashes precede replacement of personal project paths with generic /path/to/ paths.",
+  "short_hold_research_parent": "0e98455daea0c39bc7c994bc589ed87cc728e72c"
 }

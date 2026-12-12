@@ -36,6 +36,12 @@ operational backend or enable another worker. Its README documents research-only
 replay and source provenance. The existing 20-session rules remain frozen;
 40-session cases are sensitivity research only.
 
+The [December 12 short-hold research](reports/short-hold-research-2026-12-12.md)
+compares independent 1/3/5-session hypotheses with daily/weekly/20-session entry
+cadences, explicit delivery costs, sector/correlation controls and chronological
+validation. These prototypes are research-only: no robust candidate was found,
+no new worker is enabled, and all frozen strategies and learning remain unchanged.
+
 The read-only NSE depth hub resumes connection epochs from its persisted session ledger after restarts, preserving earlier session records and preventing connection-ID collisions. A missing future exchange calendar is displayed explicitly rather than inventing the next swing date.
 
 ### macOS autonomous-worker sleep protection
